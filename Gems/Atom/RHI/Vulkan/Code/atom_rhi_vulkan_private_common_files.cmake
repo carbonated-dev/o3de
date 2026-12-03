@@ -23,6 +23,7 @@ set(FILES
     Source/RHI/CommandPool.h
     Source/RHI/CommandListAllocator.cpp
     Source/RHI/CommandListAllocator.h
+    Source/RHI/AndroidPresentGuard.h
     Source/RHI/AsyncUploadQueue.cpp
     Source/RHI/AsyncUploadQueue.h
     Source/RHI/CommandQueue.cpp
