@@ -34,10 +34,50 @@
 #include <swappy/swappyVk.h>
 #endif // CARBONATED && AZ_PLATFORM_ANDROID && CARBONATED_DESIRED_FPS && CARBONATED_USE_SWAPPY
 
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+#include <AzCore/Android/AndroidEnv.h>
+#include <AzCore/Memory/SystemAllocator.h>
+#include <AzFramework/API/ApplicationAPI_Platform.h>
+#include <RHI/AndroidPresentGuard.h>
+#endif
+
 namespace AZ
 {
     namespace Vulkan
     {
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+        class SwapChainAndroidWindowListener
+            : public AzFramework::AndroidLifecycleEvents::Bus::Handler
+        {
+        public:
+            AZ_CLASS_ALLOCATOR(SwapChainAndroidWindowListener, AZ::SystemAllocator);
+
+            explicit SwapChainAndroidWindowListener(SwapChain& swapChain)
+                : m_swapChain(swapChain)
+            {
+                BusConnect();
+            }
+
+            ~SwapChainAndroidWindowListener() override
+            {
+                BusDisconnect();
+            }
+
+            void OnWindowTerminating() override
+            {
+                m_swapChain.FlushPresentationForWindowTerm();
+            }
+
+            void OnWindowInit() override
+            {
+                m_swapChain.SyncAndroidSurface();
+            }
+
+        private:
+            SwapChain& m_swapChain;
+        };
+#endif
+
         static bool IsDefaultSwapChainNeeded()
         {
             auto* xrSystem = RHI::RHISystemInterface::Get()->GetXRSystem();
@@ -47,6 +87,17 @@ namespace AZ
         RHI::Ptr<SwapChain> SwapChain::Create()
         {
             return aznew SwapChain();
+        }
+
+        SwapChain::~SwapChain()
+        {
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            if (m_androidWindowListener)
+            {
+                azdestroy(m_androidWindowListener);
+                m_androidWindowListener = nullptr;
+            }
+#endif
         }
 
         VkSwapchainKHR SwapChain::GetNativeSwapChain() const
@@ -79,6 +130,27 @@ namespace AZ
 
         bool SwapChain::ProcessRecreation()
         {
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            if (m_pendingRecreation)
+            {
+                ANativeWindow* pWindow = nullptr;
+                if (AZ::Android::AndroidEnv* pEnv = AZ::Android::AndroidEnv::Get())
+                {
+                    pWindow = pEnv->GetWindow();
+                }
+                // No ANativeWindow yet. Leave the flag set and do not call into the driver.
+                if (pWindow == nullptr)
+                {
+                    return false;
+                }
+                const bool surfaceStale = m_surface != nullptr && m_surface->GetBoundNativeWindow() != pWindow;
+                if (m_nativeSwapChain == VK_NULL_HANDLE || surfaceStale)
+                {
+                    SyncAndroidSurface();
+                    return m_nativeSwapChain != VK_NULL_HANDLE && !m_pendingRecreation;
+                }
+            }
+#endif
             if (m_pendingRecreation)
             {
                 VkSwapchainKHR oldSwapchain = m_nativeSwapChain;
@@ -177,11 +249,24 @@ namespace AZ
             }
 
             SetName(GetName());
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            if (result == RHI::ResultCode::Success && !descriptor.m_isXrSwapChain)
+            {
+                m_androidWindowListener = aznew SwapChainAndroidWindowListener(*this);
+            }
+#endif
             return result;
         }
 
         void SwapChain::ShutdownInternal()
         {
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            if (m_androidWindowListener)
+            {
+                azdestroy(m_androidWindowListener);
+                m_androidWindowListener = nullptr;
+            }
+#endif
             //Nothing to clean as all the native objects for xr swapchain is handles by xr modules
             if (GetDescriptor().m_isXrSwapChain)
             {
@@ -266,6 +351,64 @@ namespace AZ
             return RHI::ResultCode::Success;
         }
 
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+        void SwapChain::FlushPresentationForWindowTerm()
+        {
+            if (m_presentationQueue)
+            {
+                m_presentationQueue->FlushCommands();
+            }
+        }
+
+        void SwapChain::SyncAndroidSurface()
+        {
+            if (GetDescriptor().m_isXrSwapChain || m_surface == nullptr || m_presentationQueue == nullptr)
+            {
+                return;
+            }
+
+            ANativeWindow* pWindow = nullptr;
+            if (AZ::Android::AndroidEnv* pEnv = AZ::Android::AndroidEnv::Get())
+            {
+                pWindow = pEnv->GetWindow();
+            }
+            if (pWindow == nullptr)
+            {
+                m_pendingRecreation = true;
+                return;
+            }
+            if (m_surface->GetBoundNativeWindow() == pWindow && m_nativeSwapChain != VK_NULL_HANDLE)
+            {
+                return;
+            }
+
+            // Finish presents that still name the old swapchain, then drop it before the surface.
+            // vkDestroySurfaceKHR is invalid while a swapchain still references the surface.
+            m_presentationQueue->FlushCommands();
+            const VkSwapchainKHR oldSwapchain = m_nativeSwapChain;
+            m_nativeSwapChain = VK_NULL_HANDLE;
+            ShutdownImages();
+            InvalidateNativeSwapChain(oldSwapchain);
+
+            const RHI::ResultCode surfaceResult = m_surface->RebuildForWindow(pWindow);
+            if (surfaceResult != RHI::ResultCode::Success)
+            {
+                m_pendingRecreation = true;
+                return;
+            }
+
+            const RHI::ResultCode swapchainResult = CreateSwapchain();
+            if (swapchainResult != RHI::ResultCode::Success)
+            {
+                m_pendingRecreation = true;
+                return;
+            }
+
+            InitImages();
+            m_pendingRecreation = false;
+        }
+#endif
+
         uint32_t SwapChain::PresentInternal()
         {
             // No need to present a xr swapchain
@@ -276,9 +419,31 @@ namespace AZ
 
             auto& device = static_cast<Device&>(GetDevice());
 
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            {
+                ANativeWindow* pWindow = nullptr;
+                if (AZ::Android::AndroidEnv* pEnv = AZ::Android::AndroidEnv::Get())
+                {
+                    pWindow = pEnv->GetWindow();
+                }
+                if (AndroidPresentShouldDefer(m_nativeSwapChain != VK_NULL_HANDLE, pWindow != nullptr))
+                {
+                    m_pendingRecreation = true;
+                    return 0;
+                }
+            }
+#endif
+
             const uint32_t imageIndex = GetCurrentImageIndex();
 
-            auto presentCommand = [this, imageIndex, presentSemaphore = m_currentFrameContext.m_presentableSemaphore, &device](void* queue)
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            const VkSwapchainKHR swapchainHandle = m_nativeSwapChain;
+#endif
+            auto presentCommand = [this, imageIndex, presentSemaphore = m_currentFrameContext.m_presentableSemaphore, &device
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+                , swapchainHandle
+#endif
+                ](void* queue)
             {
                 Queue* vulkanQueue = static_cast<Queue*>(queue);
                 VkSemaphore waitSemaphore = presentSemaphore->GetNativeSemaphore();
@@ -326,7 +491,14 @@ namespace AZ
                 info.waitSemaphoreCount = 1;
                 info.pWaitSemaphores = &waitSemaphore;
                 info.swapchainCount = 1;
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+                // The handle is copied into the closure. m_nativeSwapChain can be cleared
+                // on the game thread before this queue thread runs.
+                VkSwapchainKHR swapchain = swapchainHandle;
+                info.pSwapchains = &swapchain;
+#else
                 info.pSwapchains = &m_nativeSwapChain;
+#endif
                 info.pImageIndices = &imageIndex;
                 info.pResults = nullptr;
 
@@ -345,7 +517,11 @@ namespace AZ
                 //
                 // These result values may occur after resizing or some window operation. We should update the surface info and recreate the swapchain.
                 // VK_SUBOPTIMAL_KHR is treated as success, but on non-mobile platforms we better update the surface info as well.
-                if (result == VK_ERROR_OUT_OF_DATE_KHR)
+                if (result == VK_ERROR_OUT_OF_DATE_KHR
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+                    || result == VK_ERROR_SURFACE_LOST_KHR
+#endif
+                    )
                 {
                     m_pendingRecreation = true;
                 }
@@ -368,7 +544,7 @@ namespace AZ
                     // VK_ERROR_OUT_OF_HOST_MEMORY
                     // VK_ERROR_OUT_OF_DEVICE_MEMORY
                     // VK_ERROR_DEVICE_LOST
-                    // VK_ERROR_SURFACE_LOST_KHR
+                    // VK_ERROR_SURFACE_LOST_KHR (on Android this is handled with OUT_OF_DATE above)
                     // VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT
                     AZ_Assert(result == VK_SUCCESS, "Unhandled error for swapchain presentation.");
                 }

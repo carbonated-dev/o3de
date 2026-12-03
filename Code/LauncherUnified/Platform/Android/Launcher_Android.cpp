@@ -27,6 +27,9 @@
 #include <android/native_window.h>
 
 #include <android_native_app_glue.h>
+#if defined(CARBONATED)
+#include <AzCore/Android/PausedLooperPoll.h>
+#endif
 
 #include <sys/resource.h>
 #include <sys/types.h>
@@ -143,11 +146,19 @@ namespace
             }
             else
             {
+                // Swappy's choreographer wakes this looper with ALOOPER_POLL_CALLBACK.
+                // Treating that like an empty poll made PumpAllEvents return and the
+                // main loop tick (and present) after APP_CMD_TERM_WINDOW.
+                // PumpSystemEventLoopOnce (o3de-gruber #1790 asset waits) calls this
+                // function once. Staying in the poll until a real command is what
+                // parks that wait after pause, instead of spinning on Swappy wakes.
+                static_assert(ALOOPER_POLL_WAKE == AZ::Android::LooperPollWake, "LooperPollWake drifted from the NDK");
+                static_assert(ALOOPER_POLL_CALLBACK == AZ::Android::LooperPollCallback, "LooperPollCallback drifted from the NDK");
                 do
                 {
                     result = looperFunc(-1, nullptr, &events, reinterpret_cast<void**>(&source));
                 }
-                while (result == ALOOPER_POLL_WAKE);
+                while (AZ::Android::PausedLooperShouldRepoll(result));
             }
 #else
             // when timeout is negative, the function will block until an event is received
@@ -292,6 +303,22 @@ namespace
 
             case APP_CMD_TERM_WINDOW:
             {
+#if defined(CARBONATED)
+                // Drain queued vkQueuePresentKHR calls before anyone drops the window.
+                // The NDK glue (android_native_app_glue.c, compiled in via
+                // native_app_glue_include.c) runs android_app_post_exec_cmd(APP_CMD_TERM_WINDOW)
+                // only after this handler returns. That post_exec is what sets
+                // android_app->window to null and unblocks onNativeWindowDestroyed,
+                // after which the framework destroys the ANativeWindow.
+                //
+                // Left as-is: the glue does not cover a driver thread that keeps using
+                // the window after vkQueuePresentKHR has returned (Mali/Swappy can
+                // signal the buffer queue that way). Forking the NDK glue to wait for
+                // that would have to be rebased on every NDK upgrade. Swapchain
+                // teardown already does DeviceWaitIdle when it destroys the VkSwapchainKHR.
+                AzFramework::AndroidLifecycleEvents::Bus::Broadcast(
+                    &AzFramework::AndroidLifecycleEvents::Bus::Events::OnWindowTerminating);
+#endif
                 AzFramework::AndroidLifecycleEvents::Bus::Broadcast(
                     &AzFramework::AndroidLifecycleEvents::Bus::Events::OnWindowDestroy);
 

@@ -67,6 +67,7 @@ set(FILES
     AzCore/Utils/Utils_Android.cpp
     AzCore/Android/AndroidEnv.cpp
     AzCore/Android/AndroidEnv.h
+    AzCore/Android/PausedLooperPoll.h
     AzCore/Android/APKFileHandler.cpp
     AzCore/Android/APKFileHandler.h
     AzCore/Android/ApiLevel.h

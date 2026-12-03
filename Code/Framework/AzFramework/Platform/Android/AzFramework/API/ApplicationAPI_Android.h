@@ -41,6 +41,11 @@ namespace AzFramework
         virtual void OnWindowInit() {}     // Application window was created
         virtual void OnWindowDestroy() {}   // Application window is going to be destroyed
 
+        //! Fired at the start of APP_CMD_TERM_WINDOW, before OnWindowDestroy and before
+        //! the ANativeWindow pointer is cleared. Presentation must finish while the NDK
+        //! glue still keeps that window alive.
+        virtual void OnWindowTerminating() {}
+
         virtual void OnWindowRedrawNeeded() {} // Application window needs to be redrawn. This is called after a window resize occurs as well. So, we can(reliably) use this for handling orientation changes.
     };
 

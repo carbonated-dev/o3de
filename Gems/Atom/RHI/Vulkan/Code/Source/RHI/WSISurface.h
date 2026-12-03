@@ -40,6 +40,15 @@ namespace AZ
             // WindowSurfaceRequestsBus::Handler overrides...
             VkSurfaceKHR GetNativeSurface() const override;
 
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            //! ANativeWindow* the current VkSurfaceKHR was created with. Null before the first create.
+            void* GetBoundNativeWindow() const { return m_boundNativeWindow; }
+
+            //! Destroy VkSurfaceKHR and create another for pNativeWindow.
+            //! The WindowSurfaceRequestsBus id stays the original window handle.
+            RHI::ResultCode RebuildForWindow(void* pNativeWindow);
+#endif
+
         protected:
             WSISurface() = default;
 
@@ -47,6 +56,10 @@ namespace AZ
 
             Descriptor m_descriptor;
             VkSurfaceKHR m_nativeSurface = VK_NULL_HANDLE;
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            void* m_boundNativeWindow = nullptr;
+            void* m_requestedNativeWindow = nullptr;
+#endif
         };
     }
 }

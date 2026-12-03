@@ -42,7 +42,7 @@ namespace AZ
             };
 
             static RHI::Ptr<SwapChain> Create();
-            ~SwapChain() = default;
+            ~SwapChain() override;
 
             VkSwapchainKHR GetNativeSwapChain() const;
             const FrameContext& GetCurrentFrameContext() const;
@@ -102,6 +102,13 @@ namespace AZ
             void InvalidateSurface();
             //! Destroy the swapchain.
             void InvalidateNativeSwapChain(VkSwapchainKHR swapchain);
+
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            friend class SwapChainAndroidWindowListener;
+            void FlushPresentationForWindowTerm();
+            void SyncAndroidSurface();
+            class SwapChainAndroidWindowListener* m_androidWindowListener = nullptr;
+#endif
 
             RHI::Ptr<WSISurface> m_surface;
             VkSwapchainKHR m_nativeSwapChain = VK_NULL_HANDLE;
