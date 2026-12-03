@@ -7,6 +7,7 @@
  */
 
 #include <ReflectionProbe/ReflectionProbe.h>
+#include <ReflectionProbe/ProbeVolumeSort.h>
 #include <ReflectionProbe/ReflectionProbeFeatureProcessor.h>
 #include <Atom/RHI/RHISystemInterface.h>
 #include <Atom/RPI.Public/Pass/Pass.h>
@@ -300,8 +301,7 @@ namespace AZ
                 && AZ::IsFiniteFloat(m_transform.GetUniformScale())
                 && m_innerExtents.IsFinite()
                 && m_outerExtents.IsFinite()
-                && m_innerObbWs.IsFinite()
-                && m_outerObbWs.IsFinite();
+                && ProbeObbsAreBindable(m_innerObbWs, m_outerObbWs);
         }
 
         void ReflectionProbe::SetCubeMapImage(const Data::Instance<RPI::Image>& cubeMapImage, const AZStd::string& relativePath)

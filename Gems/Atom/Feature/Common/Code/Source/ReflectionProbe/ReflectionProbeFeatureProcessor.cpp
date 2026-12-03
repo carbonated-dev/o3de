@@ -7,6 +7,7 @@
  */
 
 #include <ReflectionProbe/ReflectionProbeFeatureProcessor.h>
+#include <ReflectionProbe/ProbeVolumeSort.h>
 
 #include <AzCore/Serialization/SerializeContext.h>
 #include <Atom/RPI.Public/RPIUtils.h>
@@ -24,33 +25,6 @@ namespace AZ
 {
     namespace Render
     {
-#if defined(CARBONATED)
-        namespace
-        {
-            // Descending inner-volume order. A NaN half-length, position, or rotation makes
-            // the product unordered. -ffast-math deletes `x != x`, so use Obb::IsFinite
-            // (exponent bits on position, rotation, and half-lengths) before multiplying.
-            // Finite probes keep largest-first. Non-finite probes sort last.
-            bool LargerFiniteProbeVolumeFirst(const Obb& lhs, const Obb& rhs)
-            {
-                const bool lhsFinite = lhs.IsFinite();
-                const bool rhsFinite = rhs.IsFinite();
-                if (lhsFinite != rhsFinite)
-                {
-                    return lhsFinite;
-                }
-                if (!lhsFinite)
-                {
-                    return false;
-                }
-
-                const float lhsSize = lhs.GetHalfLengthX() * lhs.GetHalfLengthZ() * lhs.GetHalfLengthY();
-                const float rhsSize = rhs.GetHalfLengthX() * rhs.GetHalfLengthZ() * rhs.GetHalfLengthY();
-                return lhsSize > rhsSize;
-            }
-        }
-#endif
-
         void ReflectionProbeFeatureProcessor::Reflect(ReflectContext* context)
         {
             if (auto* serializeContext = azrtti_cast<SerializeContext*>(context))
@@ -170,7 +144,8 @@ namespace AZ
                 auto sortFn = [](ReflectionProbePtr const& probe1, ReflectionProbePtr const& probe2) -> bool
                 {
 #if defined(CARBONATED)
-                    return LargerFiniteProbeVolumeFirst(probe1->GetInnerObbWs(), probe2->GetInnerObbWs());
+                    return LargerFiniteProbeVolumeFirst(
+                        probe1->GetInnerObbWs(), probe1->GetOuterObbWs(), probe2->GetInnerObbWs(), probe2->GetOuterObbWs());
 #else
                     const Obb& obb1 = probe1->GetInnerObbWs();
                     const Obb& obb2 = probe2->GetInnerObbWs();
@@ -559,7 +534,8 @@ namespace AZ
 #if defined(CARBONATED)
                                     // A non-finite inner volume sorts last, and mesh binding uses
                                     // handles.back() as the most influential probe. Do not return it.
-                                    if (!reflectionProbe->HasFiniteBounds())
+                                    if (!ProbeObbsAreBindable(reflectionProbe->GetInnerObbWs(), reflectionProbe->GetOuterObbWs()) ||
+                                        !reflectionProbe->HasFiniteBounds())
                                     {
                                         AZ_WarningOnce(
                                             "ReflectionProbeFeatureProcessor",
@@ -584,7 +560,10 @@ namespace AZ
             {
 #if defined(CARBONATED)
                 return LargerFiniteProbeVolumeFirst(
-                    m_reflectionProbeMap[handle1]->GetInnerObbWs(), m_reflectionProbeMap[handle2]->GetInnerObbWs());
+                    m_reflectionProbeMap[handle1]->GetInnerObbWs(),
+                    m_reflectionProbeMap[handle1]->GetOuterObbWs(),
+                    m_reflectionProbeMap[handle2]->GetInnerObbWs(),
+                    m_reflectionProbeMap[handle2]->GetOuterObbWs());
 #else
                 const Obb& obb1 = m_reflectionProbeMap[handle1]->GetInnerObbWs();
                 const Obb& obb2 = m_reflectionProbeMap[handle2]->GetInnerObbWs();
