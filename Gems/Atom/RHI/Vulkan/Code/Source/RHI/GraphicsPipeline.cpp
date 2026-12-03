@@ -14,6 +14,9 @@
 #include <RHI/RenderPass.h>
 #include <RHI/PipelineLibrary.h>
 #include <Atom/RHI.Reflect/VkAllocator.h>
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+#include <RHI/PipelineCreateSerialize.h>
+#endif
 
 namespace AZ
 {
@@ -106,6 +109,12 @@ namespace AZ
 
             const VkPipelineCache pipelineCache = descriptor.m_pipelineLibrary ? descriptor.m_pipelineLibrary->GetNativePipelineCache() : VK_NULL_HANDLE;
 
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            // Mali cmpbe faults if two job threads enter vkCreateGraphicsPipelines together.
+            // The lock is not taken for Adreno or any non-ARM vendor.
+            const RHI::VendorId vendorId = descriptor.m_device->GetPhysicalDevice().GetDescriptor().m_vendorId;
+            PipelineCreateSerializeScope pipelineCreateSerializeScope(vendorId);
+#endif
             const VkResult vkResult = descriptor.m_device->GetContext().CreateGraphicsPipelines(
                 descriptor.m_device->GetNativeDevice(), pipelineCache, 1, &createInfo, VkSystemAllocator::Get(), &GetNativePipelineRef());
 

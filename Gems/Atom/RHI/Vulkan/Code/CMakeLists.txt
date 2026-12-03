@@ -138,6 +138,18 @@ if(PAL_TRAIT_BUILD_HOST_TOOLS)
 
 endif()
 
+if(PAL_TRAIT_BUILD_TESTS_SUPPORTED)
+    add_executable(Atom_RHI_Vulkan_PipelineCreateSerialize_Tests
+        ${CMAKE_CURRENT_LIST_DIR}/Tests/PipelineCreateSerialize_host.cpp)
+    target_include_directories(Atom_RHI_Vulkan_PipelineCreateSerialize_Tests
+        PRIVATE ${CMAKE_CURRENT_LIST_DIR}/Source)
+    ly_add_test(
+        NAME Atom_RHI_Vulkan.PipelineCreateSerialize
+        TEST_SUITE main
+        TEST_COMMAND $<TARGET_FILE:Atom_RHI_Vulkan_PipelineCreateSerialize_Tests>
+    )
+endif()
+
 if(NOT PAL_TRAIT_ATOM_RHI_VULKAN_SUPPORTED)
 
     # Create alias for Atom RHI Vulkan private Gem Module

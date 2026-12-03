@@ -11,6 +11,9 @@
 #include <RHI/PipelineLayout.h>
 #include <RHI/PipelineLibrary.h>
 #include <Atom/RHI.Reflect/VkAllocator.h>
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+#include <RHI/PipelineCreateSerialize.h>
+#endif
 
 namespace AZ
 {
@@ -57,6 +60,10 @@ namespace AZ
             createInfo.basePipelineHandle = VK_NULL_HANDLE;
             createInfo.basePipelineIndex = -1;
 
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            const RHI::VendorId vendorId = descriptor.m_device->GetPhysicalDevice().GetDescriptor().m_vendorId;
+            PipelineCreateSerializeScope pipelineCreateSerializeScope(vendorId);
+#endif
             VkResult result = descriptor.m_device->GetContext().CreateComputePipelines(
                 descriptor.m_device->GetNativeDevice(), VK_NULL_HANDLE, 1, &createInfo, VkSystemAllocator::Get(), &GetNativePipelineRef());
 
