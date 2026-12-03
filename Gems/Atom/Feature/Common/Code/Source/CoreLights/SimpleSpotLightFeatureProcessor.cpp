@@ -28,6 +28,17 @@ namespace AZ
 {
     namespace Render
     {
+#if defined(CARBONATED)
+        namespace
+        {
+            // Exponent-bit test. Safe under -ffast-math, unlike `x == x`.
+            bool IsFiniteFloat3(const float* pValues)
+            {
+                return AZ::IsFiniteFloat(pValues[0]) && AZ::IsFiniteFloat(pValues[1]) && AZ::IsFiniteFloat(pValues[2]);
+            }
+        }
+#endif
+
         void SimpleSpotLightFeatureProcessor::Reflect(ReflectContext* context)
         {
             if (auto * serializeContext = azrtti_cast<SerializeContext*>(context))
@@ -250,6 +261,13 @@ namespace AZ
         {
             AZ_Assert(handle.IsValid(), "Invalid LightHandle passed to SimpleSpotLightFeatureProcessor::SetTransform().");
 
+#if defined(CARBONATED)
+            if (!transform.GetTranslation().IsFinite())
+            {
+                AZ_Warning("SimpleSpotLightFeatureProcessor", false, "SetTransform rejected: non-finite position.");
+                return;
+            }
+#endif
             m_lightData.GetData<1>(handle.GetIndex()).m_transform = transform;
 
             auto newDirection = transform.GetBasisZ();
@@ -482,7 +500,12 @@ namespace AZ
             // Initialize with all the simple spot light indices
             std::iota(sortedLights.begin(), sortedLights.end(), 0);
             // Only sort if we are going to limit the number of visible decals
+#if defined(CARBONATED)
+            const bool sortedByDistance = numVisibleLights < dataVector.size();
+            if (sortedByDistance)
+#else
             if (numVisibleLights < dataVector.size())
+#endif
             {
                 AZ::Vector3 viewPos = view->GetViewToWorldMatrix().GetTranslation();
                 AZStd::sort(
@@ -495,10 +518,8 @@ namespace AZ
                         // Non-finite positions sort to the back; finite lights stay nearest-first.
                         const float* pLhsPos = dataVector[lhs].m_position.data();
                         const float* pRhsPos = dataVector[rhs].m_position.data();
-                        const bool lhsFinite =
-                            AZ::IsFiniteFloat(pLhsPos[0]) && AZ::IsFiniteFloat(pLhsPos[1]) && AZ::IsFiniteFloat(pLhsPos[2]);
-                        const bool rhsFinite =
-                            AZ::IsFiniteFloat(pRhsPos[0]) && AZ::IsFiniteFloat(pRhsPos[1]) && AZ::IsFiniteFloat(pRhsPos[2]);
+                        const bool lhsFinite = IsFiniteFloat3(pLhsPos);
+                        const bool rhsFinite = IsFiniteFloat3(pRhsPos);
                         if (lhsFinite != rhsFinite)
                         {
                             return lhsFinite;
@@ -521,10 +542,34 @@ namespace AZ
             const AZ::Frustum viewFrustum = AZ::Frustum::CreateFromMatrixColumnMajor(view->GetWorldToClipMatrix());
             AZStd::vector<uint32_t> visibilityBuffer;
             visibilityBuffer.reserve(numVisibleLights);
+#if defined(CARBONATED)
+            bool warnedNonFiniteLight = false;
+#endif
             for (uint32_t i = 0; i < sortedLights.size() && visibilityBuffer.size() < numVisibleLights; ++i)
             {
                 uint32_t dataIndex = sortedLights[i];
                 const auto& lightData = dataVector[dataIndex];
+#if defined(CARBONATED)
+                const float* pPosition = lightData.m_position.data();
+                if (!IsFiniteFloat3(pPosition))
+                {
+                    if (!warnedNonFiniteLight)
+                    {
+                        AZ_Warning(
+                            "SimpleSpotLightFeatureProcessor",
+                            false,
+                            "CullLights skipped non-finite light position at index %u.",
+                            dataIndex);
+                        warnedNonFiniteLight = true;
+                    }
+                    // When the list was distance-sorted, every later entry is non-finite too.
+                    if (sortedByDistance)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+#endif
                 float radius = LightCommon::GetRadiusFromInvRadiusSquared(abs(lightData.m_invAttenuationRadiusSquared));
                 AZ::Vector3 position = AZ::Vector3::CreateFromFloat3(lightData.m_position.data());
                 

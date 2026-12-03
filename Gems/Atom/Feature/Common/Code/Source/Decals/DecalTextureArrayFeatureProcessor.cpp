@@ -63,6 +63,19 @@ namespace AZ
                 return {};
             }
 
+#if defined(CARBONATED)
+            // Exponent-bit test. Safe under -ffast-math, unlike `x == x`.
+            bool IsFiniteFloat3(const float* pValues)
+            {
+                return AZ::IsFiniteFloat(pValues[0]) && AZ::IsFiniteFloat(pValues[1]) && AZ::IsFiniteFloat(pValues[2]);
+            }
+
+            bool IsFiniteFloat4(const float* pValues)
+            {
+                return IsFiniteFloat3(pValues) && AZ::IsFiniteFloat(pValues[3]);
+            }
+#endif
+
             static AZ::Data::Asset<AZ::RPI::MaterialAsset> QueueMaterialAssetLoad(const AZ::Data::AssetId material)
             {
                 auto asset = AZ::Data::AssetManager::Instance().GetAsset<AZ::RPI::MaterialAsset>(material, AZ::Data::AssetLoadBehavior::QueueLoad);
@@ -274,6 +287,18 @@ namespace AZ
 #endif
             if (handle.IsValid())
             {
+#if defined(CARBONATED)
+                if (!IsFiniteFloat3(data.m_position.data()) || !IsFiniteFloat3(data.m_halfSize.data()) ||
+                    !IsFiniteFloat4(data.m_quaternion.data()))
+                {
+                    AZ_Warning(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "SetDecalData rejected: non-finite position, half-size, or orientation for handle %u.",
+                        handle.GetIndex());
+                    return;
+                }
+#endif
                 m_decalData.GetData<0>(handle.GetIndex()) = data;
                 m_deviceBufferNeedsUpdate = true;
             }
@@ -325,6 +350,15 @@ namespace AZ
             {
 #if defined(CARBONATED)
                 AZStd::unique_lock<AZStd::shared_mutex> writeLock(m_decalDataMutex);
+                if (!orientation.IsFinite())
+                {
+                    AZ_Warning(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "SetDecalOrientation rejected: non-finite orientation for handle %u.",
+                        handle.GetIndex());
+                    return;
+                }
 #endif
                 orientation.StoreToFloat4(m_decalData.GetData<0>(handle.GetIndex()).m_quaternion.data());
                 m_deviceBufferNeedsUpdate = true;
@@ -375,6 +409,17 @@ namespace AZ
 #endif
             if (handle.IsValid())
             {
+#if defined(CARBONATED)
+                if (!IsVectorValid(halfSize))
+                {
+                    AZ_Warning(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "SetDecalHalfSize rejected: non-finite half-size for handle %u.",
+                        handle.GetIndex());
+                    return;
+                }
+#endif
                 halfSize.StoreToFloat3(m_decalData.GetData<0>(handle.GetIndex()).m_halfSize.data());
                 UpdateBounds(handle);
                 m_deviceBufferNeedsUpdate = true;
@@ -453,9 +498,16 @@ namespace AZ
             {
 #if defined(CARBONATED)
                 // We don't lock SetDecalTransform, the other SetDecal functions used will handle their own locks.
-                if (!IsVectorValid(world.GetTranslation()))
+                // Check the stored inputs before the half-size multiply. A test of that product can be
+                // compiled out under -ffast-math because the compiler treats the arithmetic as finite.
+                if (!IsVectorValid(world.GetTranslation()) || !IsVectorValid(nonUniformScale) ||
+                    !AZ::IsFiniteFloat(world.GetUniformScale()) || !world.GetRotation().IsFinite())
                 {
-                    AZ_Error("DecalTextureArrayFeatureProcessor", false, "SetDecalTransform rejected: non-finite world translation for handle %u.", handle.GetIndex());
+                    AZ_Error(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "SetDecalTransform rejected: non-finite translation, scale, or orientation for handle %u.",
+                        handle.GetIndex());
                     return;
                 }
 #endif
@@ -743,10 +795,8 @@ namespace AZ
                         // positions sort to the back; finite decals stay nearest-first.
                         const float* pLhsPos = dataVector[lhs].m_position.data();
                         const float* pRhsPos = dataVector[rhs].m_position.data();
-                        const bool lhsFinite =
-                            AZ::IsFiniteFloat(pLhsPos[0]) && AZ::IsFiniteFloat(pLhsPos[1]) && AZ::IsFiniteFloat(pLhsPos[2]);
-                        const bool rhsFinite =
-                            AZ::IsFiniteFloat(pRhsPos[0]) && AZ::IsFiniteFloat(pRhsPos[1]) && AZ::IsFiniteFloat(pRhsPos[2]);
+                        const bool lhsFinite = IsFiniteFloat3(pLhsPos);
+                        const bool rhsFinite = IsFiniteFloat3(pRhsPos);
                         if (lhsFinite != rhsFinite)
                         {
                             return lhsFinite;
@@ -781,10 +831,44 @@ namespace AZ
             const AZ::Frustum viewFrustum = AZ::Frustum::CreateFromMatrixColumnMajor(view->GetWorldToClipMatrix());
             AZStd::vector<uint32_t> visibilityBuffer;
             visibilityBuffer.reserve(numVisibleDecals);
+#if defined(CARBONATED)
+            bool warnedNonFiniteDecal = false;
+#endif
             for (uint32_t i = 0; i < sortedDecals.size() && visibilityBuffer.size() < numVisibleDecals; ++i)
             {
                 uint32_t dataIndex = sortedDecals[i];
                 const auto& decalData = dataVector[dataIndex];
+
+#if defined(CARBONATED)
+                // Non-finite positions are a suffix of the distance sort. Do not build an Obb or run
+                // Overlaps on them: a passing test would upload the index and the shader would read NaN.
+                const float* pPosition = decalData.m_position.data();
+                const float* pHalfSize = decalData.m_halfSize.data();
+                const float* pOrientation = decalData.m_quaternion.data();
+                const bool positionFinite = IsFiniteFloat3(pPosition);
+                const bool halfSizeFinite = IsFiniteFloat3(pHalfSize);
+                const bool orientationFinite = IsFiniteFloat4(pOrientation);
+                if (!positionFinite || !halfSizeFinite || !orientationFinite)
+                {
+                    if (!warnedNonFiniteDecal)
+                    {
+                        AZ_Warning(
+                            "DecalTextureArrayFeatureProcessor",
+                            false,
+                            "CullDecals skipped non-finite decal %u (position %s, half-size %s, orientation %s).",
+                            dataIndex,
+                            positionFinite ? "finite" : "non-finite",
+                            halfSizeFinite ? "finite" : "non-finite",
+                            orientationFinite ? "finite" : "non-finite");
+                        warnedNonFiniteDecal = true;
+                    }
+                    if (!positionFinite)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+#endif
 
 #if defined(CARBONATED) && defined(CARBONATED_DECAL_VISTOGGLE)
                 // In lieu of a visibility toggle, prevent sending decals to the GPU that are not visible
