@@ -11,6 +11,7 @@
 #include <Atom/RHI.Reflect/SwapChainDescriptor.h>
 #include <AzCore/std/containers/list.h>
 #include <AzCore/std/containers/vector.h>
+#include <AzCore/std/parallel/atomic.h>
 #include <AzCore/std/utils.h>
 #include <RHI/Semaphore.h>
 #include <RHI/Image.h>
@@ -45,6 +46,8 @@ namespace AZ
             ~SwapChain() override;
 
             VkSwapchainKHR GetNativeSwapChain() const;
+            VkSwapchainKHR LoadNativeSwapChain() const;
+            void StoreNativeSwapChain(VkSwapchainKHR swapchain);
             const FrameContext& GetCurrentFrameContext() const;
             const WSISurface& GetSurface() const;
             const CommandQueue& GetPresentationQueue() const;
@@ -106,12 +109,19 @@ namespace AZ
 #if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
             friend class SwapChainAndroidWindowListener;
             void FlushPresentationForWindowTerm();
-            void SyncAndroidSurface();
+            void SyncAndroidSurface(bool forceRebuild);
+            void RetireSkippedPresentSemaphores();
             class SwapChainAndroidWindowListener* m_androidWindowListener = nullptr;
+            AZStd::atomic<bool> m_surfaceLost{ false };
 #endif
 
             RHI::Ptr<WSISurface> m_surface;
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            // Present runs on the queue thread. Recreation writes this on the game thread.
+            AZStd::atomic<VkSwapchainKHR> m_nativeSwapChain{ VK_NULL_HANDLE };
+#else
             VkSwapchainKHR m_nativeSwapChain = VK_NULL_HANDLE;
+#endif
             CommandQueue* m_presentationQueue = nullptr;
             FrameContext m_currentFrameContext;
 

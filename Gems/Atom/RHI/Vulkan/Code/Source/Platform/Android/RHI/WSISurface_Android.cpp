@@ -13,6 +13,7 @@
 #include <Atom/RHI.Reflect/VkAllocator.h>
 #if defined(CARBONATED)
 #include <AzCore/Android/AndroidEnv.h>
+#include <AzCore/Android/AndroidWindowGeneration.h>
 #endif
 
 namespace AZ
@@ -25,17 +26,20 @@ namespace AZ
 
             ANativeWindow* pWindow = reinterpret_cast<ANativeWindow*>(m_descriptor.m_windowHandle.GetIndex());
 #if defined(CARBONATED)
-            // The RHI window handle is the bus id and can still be the ANativeWindow* from
-            // the previous resume. The live window is whichever APP_CMD_INIT_WINDOW last stored.
+            // The RHI window handle is the bus id from the first ANativeWindow*.
+            // APP_CMD_INIT_WINDOW stores the live one on AndroidEnv.
+            uint64_t windowGeneration = 0;
             if (m_requestedNativeWindow != nullptr)
             {
                 pWindow = static_cast<ANativeWindow*>(m_requestedNativeWindow);
+                windowGeneration = m_requestedWindowGeneration;
             }
             else if (AZ::Android::AndroidEnv* pEnv = AZ::Android::AndroidEnv::Get())
             {
                 if (ANativeWindow* pCurrent = pEnv->GetWindow())
                 {
                     pWindow = pCurrent;
+                    windowGeneration = AZ::Android::GetWindowGeneration();
                 }
             }
             if (pWindow == nullptr)
@@ -43,6 +47,7 @@ namespace AZ
                 return RHI::ResultCode::InvalidArgument;
             }
             m_boundNativeWindow = pWindow;
+            m_boundWindowGeneration = windowGeneration;
 #endif
 
             VkAndroidSurfaceCreateInfoKHR createInfo{};
@@ -57,13 +62,16 @@ namespace AZ
         }
 
 #if defined(CARBONATED)
-        RHI::ResultCode WSISurface::RebuildForWindow(void* pNativeWindow)
+        RHI::ResultCode WSISurface::RebuildForWindow(void* pNativeWindow, uint64_t windowGeneration, bool forceRebuild)
         {
             if (pNativeWindow == nullptr)
             {
                 return RHI::ResultCode::InvalidArgument;
             }
-            if (m_nativeSurface != VK_NULL_HANDLE && m_boundNativeWindow == pNativeWindow)
+            // Android can reuse an ANativeWindow* after TERM_WINDOW. The generation
+            // is bumped there, so a same pointer still rebuilds. SURFACE_LOST forces
+            // a rebuild even when the generation did not move.
+            if (!forceRebuild && m_nativeSurface != VK_NULL_HANDLE && m_boundWindowGeneration == windowGeneration)
             {
                 return RHI::ResultCode::Success;
             }
@@ -76,8 +84,10 @@ namespace AZ
             }
 
             m_requestedNativeWindow = pNativeWindow;
+            m_requestedWindowGeneration = windowGeneration;
             const RHI::ResultCode result = BuildNativeSurface();
             m_requestedNativeWindow = nullptr;
+            m_requestedWindowGeneration = 0;
             return result;
         }
 #endif

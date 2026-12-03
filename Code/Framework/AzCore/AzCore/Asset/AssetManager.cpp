@@ -354,7 +354,7 @@ namespace AZ::Data
         {
             AZ_PROFILE_SCOPE(AzCore, "WaitForAsset - %s", m_assetData.GetHint().c_str());
 #if defined(CARBONATED) && defined(CARBONATED_ASSET_WAIT_TIMEOUT)
-            const int64_t startTime = m_timeoutMillis ? static_cast<int64_t>(AZ::GetRealElapsedTimeMs()) : 0;
+            int64_t startTime = m_timeoutMillis ? static_cast<int64_t>(AZ::GetRealElapsedTimeMs()) : 0;
             int jobCount = 0;
 #endif
 
@@ -378,7 +378,19 @@ namespace AZ::Data
                         if (currentWaitForAssetUpdate >= MaxWaitForAssetUpdateMs)
                         {
                             currentWaitForAssetUpdate = 0;
+#if defined(CARBONATED_ASSET_WAIT_TIMEOUT)
+                            // The broadcast can park this thread in the Android looper for the
+                            // whole time the activity is stopped. That wall time is not a load.
+                            const int64_t beforeWaitForAssetUpdate = m_timeoutMillis ? static_cast<int64_t>(AZ::GetRealElapsedTimeMs()) : 0;
+#endif
                             AZ::AssetLoadNotification::AssetLoadNotificatorBus::Broadcast(&AZ::AssetLoadNotification::AssetLoadNotificatorBus::Events::WaitForAssetUpdate);
+#if defined(CARBONATED_ASSET_WAIT_TIMEOUT)
+                            if (m_timeoutMillis)
+                            {
+                                const int64_t afterWaitForAssetUpdate = static_cast<int64_t>(AZ::GetRealElapsedTimeMs());
+                                startTime += afterWaitForAssetUpdate - beforeWaitForAssetUpdate;
+                            }
+#endif
                         }
 #endif
                         AssetManager::Instance().DispatchEvents();

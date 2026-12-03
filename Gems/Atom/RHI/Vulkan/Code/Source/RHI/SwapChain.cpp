@@ -36,6 +36,8 @@
 
 #if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
 #include <AzCore/Android/AndroidEnv.h>
+#include <AzCore/Android/AndroidWindowGeneration.h>
+#include <AzCore/Debug/Trace.h>
 #include <AzCore/Memory/SystemAllocator.h>
 #include <AzFramework/API/ApplicationAPI_Platform.h>
 #include <RHI/AndroidPresentGuard.h>
@@ -70,7 +72,7 @@ namespace AZ
 
             void OnWindowInit() override
             {
-                m_swapChain.SyncAndroidSurface();
+                m_swapChain.SyncAndroidSurface(false);
             }
 
         private:
@@ -100,9 +102,27 @@ namespace AZ
 #endif
         }
 
+        VkSwapchainKHR SwapChain::LoadNativeSwapChain() const
+        {
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            return m_nativeSwapChain.load(AZStd::memory_order_acquire);
+#else
+            return m_nativeSwapChain;
+#endif
+        }
+
+        void SwapChain::StoreNativeSwapChain(VkSwapchainKHR swapchain)
+        {
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            m_nativeSwapChain.store(swapchain, AZStd::memory_order_release);
+#else
+            m_nativeSwapChain = swapchain;
+#endif
+        }
+
         VkSwapchainKHR SwapChain::GetNativeSwapChain() const
         {
-            return m_nativeSwapChain;
+            return LoadNativeSwapChain();
         }
 
         const SwapChain::FrameContext& SwapChain::GetCurrentFrameContext() const
@@ -131,29 +151,38 @@ namespace AZ
         bool SwapChain::ProcessRecreation()
         {
 #if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
-            if (m_pendingRecreation)
+            const bool surfaceLost = m_surfaceLost.exchange(false, AZStd::memory_order_acq_rel);
+            if (m_pendingRecreation || surfaceLost)
             {
                 ANativeWindow* pWindow = nullptr;
+                uint64_t windowGeneration = 0;
                 if (AZ::Android::AndroidEnv* pEnv = AZ::Android::AndroidEnv::Get())
                 {
                     pWindow = pEnv->GetWindow();
+                    windowGeneration = AZ::Android::GetWindowGeneration();
                 }
-                // No ANativeWindow yet. Leave the flag set and do not call into the driver.
+                // No ANativeWindow yet. Leave the flags set and do not call into the driver.
                 if (pWindow == nullptr)
                 {
+                    if (surfaceLost)
+                    {
+                        m_surfaceLost.store(true, AZStd::memory_order_release);
+                    }
                     return false;
                 }
-                const bool surfaceStale = m_surface != nullptr && m_surface->GetBoundNativeWindow() != pWindow;
-                if (m_nativeSwapChain == VK_NULL_HANDLE || surfaceStale)
+                const bool generationStale = m_surface == nullptr || m_surface->GetBoundWindowGeneration() != windowGeneration;
+                // SURFACE_LOST must rebuild the VkSurfaceKHR. CreateSwapchainKHR on the lost
+                // surface is the path this branch skips.
+                if (surfaceLost || LoadNativeSwapChain() == VK_NULL_HANDLE || generationStale)
                 {
-                    SyncAndroidSurface();
-                    return m_nativeSwapChain != VK_NULL_HANDLE && !m_pendingRecreation;
+                    SyncAndroidSurface(surfaceLost);
+                    return LoadNativeSwapChain() != VK_NULL_HANDLE && !m_pendingRecreation;
                 }
             }
 #endif
             if (m_pendingRecreation)
             {
-                VkSwapchainKHR oldSwapchain = m_nativeSwapChain;
+                VkSwapchainKHR oldSwapchain = LoadNativeSwapChain();
                 ShutdownImages();
                 CreateSwapchain();
                 // Destroy the old swapchain AFTER creating the new one (because it's used for building the new one)
@@ -201,7 +230,7 @@ namespace AZ
 
             // Set SwapIntervalNS
             auto& device = static_cast<Device&>(GetDevice());
-            SwappyVk_setSwapIntervalNS(device.GetNativeDevice(), m_nativeSwapChain, swappyTargetNs);
+            SwappyVk_setSwapIntervalNS(device.GetNativeDevice(), LoadNativeSwapChain(), swappyTargetNs);
 #endif // AZ_PLATFORM_ANDROID && CARBONATED_USE_SWAPPY
         }
 #endif // CARBONATED && CARBONATED_DESIRED_FPS
@@ -273,8 +302,8 @@ namespace AZ
                 return;
             }
 
-            InvalidateNativeSwapChain(m_nativeSwapChain);
-            m_nativeSwapChain = VK_NULL_HANDLE;
+            InvalidateNativeSwapChain(LoadNativeSwapChain());
+            StoreNativeSwapChain(VK_NULL_HANDLE);
             InvalidateSurface();
             m_presentationQueue = nullptr;
 
@@ -325,7 +354,7 @@ namespace AZ
 
         RHI::ResultCode SwapChain::ResizeInternal(const RHI::SwapChainDimensions& dimensions, RHI::SwapChainDimensions* nativeDimensions)
         {
-            VkSwapchainKHR oldSwapchain = m_nativeSwapChain;
+            VkSwapchainKHR oldSwapchain = LoadNativeSwapChain();
             auto& device = static_cast<Device&>(GetDevice());
             m_dimensions = dimensions;
 
@@ -358,9 +387,37 @@ namespace AZ
             {
                 m_presentationQueue->FlushCommands();
             }
+            // vkQueuePresentKHR can return before Mali or Swappy finishes touching the
+            // ANativeWindow. Wait for that device work before the glue destroys the window.
+            auto& device = static_cast<Device&>(GetDevice());
+            device.GetContext().DeviceWaitIdle(device.GetNativeDevice());
         }
 
-        void SwapChain::SyncAndroidSurface()
+        void SwapChain::RetireSkippedPresentSemaphores()
+        {
+            auto& device = static_cast<Device&>(GetDevice());
+            auto& semaphoreAllocator = device.GetSwapChainSemaphoreAllocator();
+            if (Semaphore* pPresentable = m_currentFrameContext.m_presentableSemaphore)
+            {
+                // The frame submit already signalled this binary semaphore. Present is the wait.
+                // Recycling a signalled semaphore into the next acquire is invalid, and binary
+                // semaphores cannot be reset. Drop it instead.
+                pPresentable->SetRecycleValue(false);
+                semaphoreAllocator.DeAllocate(pPresentable);
+                m_currentFrameContext.m_presentableSemaphore = nullptr;
+            }
+            if (Semaphore* pImageAvailable = m_currentFrameContext.m_imageAvailableSemaphore)
+            {
+                semaphoreAllocator.DeAllocate(pImageAvailable);
+                m_currentFrameContext.m_imageAvailableSemaphore = nullptr;
+            }
+            AZ_WarningOnce(
+                "SwapChain",
+                false,
+                "Skipped an Android present because the window or swapchain is gone. The present semaphore was not recycled.");
+        }
+
+        void SwapChain::SyncAndroidSurface(bool forceRebuild)
         {
             if (GetDescriptor().m_isXrSwapChain || m_surface == nullptr || m_presentationQueue == nullptr)
             {
@@ -368,16 +425,24 @@ namespace AZ
             }
 
             ANativeWindow* pWindow = nullptr;
+            uint64_t windowGeneration = 0;
             if (AZ::Android::AndroidEnv* pEnv = AZ::Android::AndroidEnv::Get())
             {
                 pWindow = pEnv->GetWindow();
+                windowGeneration = AZ::Android::GetWindowGeneration();
             }
             if (pWindow == nullptr)
             {
                 m_pendingRecreation = true;
+                if (forceRebuild)
+                {
+                    m_surfaceLost.store(true, AZStd::memory_order_release);
+                }
                 return;
             }
-            if (m_surface->GetBoundNativeWindow() == pWindow && m_nativeSwapChain != VK_NULL_HANDLE)
+            if (!forceRebuild &&
+                m_surface->GetBoundWindowGeneration() == windowGeneration &&
+                LoadNativeSwapChain() != VK_NULL_HANDLE)
             {
                 return;
             }
@@ -385,12 +450,12 @@ namespace AZ
             // Finish presents that still name the old swapchain, then drop it before the surface.
             // vkDestroySurfaceKHR is invalid while a swapchain still references the surface.
             m_presentationQueue->FlushCommands();
-            const VkSwapchainKHR oldSwapchain = m_nativeSwapChain;
-            m_nativeSwapChain = VK_NULL_HANDLE;
+            const VkSwapchainKHR oldSwapchain = LoadNativeSwapChain();
+            StoreNativeSwapChain(VK_NULL_HANDLE);
             ShutdownImages();
             InvalidateNativeSwapChain(oldSwapchain);
 
-            const RHI::ResultCode surfaceResult = m_surface->RebuildForWindow(pWindow);
+            const RHI::ResultCode surfaceResult = m_surface->RebuildForWindow(pWindow, windowGeneration, forceRebuild);
             if (surfaceResult != RHI::ResultCode::Success)
             {
                 m_pendingRecreation = true;
@@ -426,9 +491,10 @@ namespace AZ
                 {
                     pWindow = pEnv->GetWindow();
                 }
-                if (AndroidPresentShouldDefer(m_nativeSwapChain != VK_NULL_HANDLE, pWindow != nullptr))
+                if (AndroidPresentShouldDefer(LoadNativeSwapChain() != VK_NULL_HANDLE, pWindow != nullptr))
                 {
                     m_pendingRecreation = true;
+                    RetireSkippedPresentSemaphores();
                     return 0;
                 }
             }
@@ -437,7 +503,7 @@ namespace AZ
             const uint32_t imageIndex = GetCurrentImageIndex();
 
 #if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
-            const VkSwapchainKHR swapchainHandle = m_nativeSwapChain;
+            const VkSwapchainKHR swapchainHandle = LoadNativeSwapChain();
 #endif
             auto presentCommand = [this, imageIndex, presentSemaphore = m_currentFrameContext.m_presentableSemaphore, &device
 #if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
@@ -517,14 +583,19 @@ namespace AZ
                 //
                 // These result values may occur after resizing or some window operation. We should update the surface info and recreate the swapchain.
                 // VK_SUBOPTIMAL_KHR is treated as success, but on non-mobile platforms we better update the surface info as well.
-                if (result == VK_ERROR_OUT_OF_DATE_KHR
-#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
-                    || result == VK_ERROR_SURFACE_LOST_KHR
-#endif
-                    )
+                if (result == VK_ERROR_OUT_OF_DATE_KHR)
                 {
                     m_pendingRecreation = true;
                 }
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+                else if (result == VK_ERROR_SURFACE_LOST_KHR)
+                {
+                    // Do not CreateSwapchainKHR on this VkSurfaceKHR. ProcessRecreation
+                    // rebuilds the surface when m_surfaceLost is set.
+                    m_surfaceLost.store(true, AZStd::memory_order_release);
+                    m_pendingRecreation = true;
+                }
+#endif
                 else if (result == VK_SUBOPTIMAL_KHR)
                 {
                     // On mobile platforms the swapchain won't be recreated on VK_SUBOPTIMAL_KHR.
@@ -735,10 +806,12 @@ namespace AZ
             createInfo.presentMode = m_presentMode;
             createInfo.clipped = VK_FALSE;
             // Pass the current swapchain as the old one
-            createInfo.oldSwapchain = m_nativeSwapChain;
+            createInfo.oldSwapchain = LoadNativeSwapChain();
 
+            VkSwapchainKHR createdSwapchain = VK_NULL_HANDLE;
             const VkResult result =
-                device.GetContext().CreateSwapchainKHR(device.GetNativeDevice(), &createInfo, VkSystemAllocator::Get(), &m_nativeSwapChain);
+                device.GetContext().CreateSwapchainKHR(device.GetNativeDevice(), &createInfo, VkSystemAllocator::Get(), &createdSwapchain);
+            StoreNativeSwapChain(createdSwapchain);
             AssertSuccess(result);
 
             return ConvertResult(result);
@@ -751,7 +824,7 @@ namespace AZ
             Semaphore* imageAvailableSemaphore = semaphoreAllocator.Allocate();
             VkResult vkResult = device.GetContext().AcquireNextImageKHR(
                 device.GetNativeDevice(),
-                m_nativeSwapChain,
+                LoadNativeSwapChain(),
                 UINT64_MAX,
                 imageAvailableSemaphore->GetNativeSemaphore(),
                 VK_NULL_HANDLE,
@@ -841,7 +914,7 @@ namespace AZ
 
             m_dimensions.m_imageCount = 0;
             VkResult vkResult =
-                device.GetContext().GetSwapchainImagesKHR(device.GetNativeDevice(), m_nativeSwapChain, &m_dimensions.m_imageCount, nullptr);
+                device.GetContext().GetSwapchainImagesKHR(device.GetNativeDevice(), LoadNativeSwapChain(), &m_dimensions.m_imageCount, nullptr);
             AssertSuccess(vkResult);
             RETURN_RESULT_IF_UNSUCCESSFUL(ConvertResult(vkResult));
 
@@ -850,7 +923,7 @@ namespace AZ
             // Retrieve the native images of the swapchain so they are
             // available when we init the images in InitImageInternal
             vkResult = device.GetContext().GetSwapchainImagesKHR(
-                device.GetNativeDevice(), m_nativeSwapChain, &m_dimensions.m_imageCount, m_swapchainNativeImages.data());
+                device.GetNativeDevice(), LoadNativeSwapChain(), &m_dimensions.m_imageCount, m_swapchainNativeImages.data());
             AssertSuccess(vkResult);
             RETURN_RESULT_IF_UNSUCCESSFUL(ConvertResult(vkResult));
             AZLOG_DEBUG("Obtained presentable images.\n");
@@ -879,11 +952,11 @@ namespace AZ
                         activity,
                         vulkanPhysicalDevice.GetNativePhysicalDevice(),
                         device.GetNativeDevice(),
-                        m_nativeSwapChain,
+                        LoadNativeSwapChain(),
                         &m_refreshNs);
 
                     // Inform Swappy the window and presentation queue
-                    SwappyVk_setWindow(device.GetNativeDevice(), m_nativeSwapChain, androidEnv->GetWindow());
+                    SwappyVk_setWindow(device.GetNativeDevice(), LoadNativeSwapChain(), androidEnv->GetWindow());
 
                     SwappyVk_setQueueFamilyIndex(
                         device.GetNativeDevice(), vulkanQueue->GetNativeQueue(), m_presentationQueue->GetId().m_familyIndex);

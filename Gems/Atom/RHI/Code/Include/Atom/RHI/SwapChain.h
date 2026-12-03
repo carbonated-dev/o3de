@@ -10,6 +10,9 @@
 #include <Atom/RHI.Reflect/SwapChainDescriptor.h>
 #include <Atom/RHI/ImagePoolBase.h>
 #include <Atom/RHI/XRRenderingInterface.h>
+#if defined(CARBONATED)
+#include <AzCore/std/parallel/atomic.h>
+#endif
 
 namespace AZ::RHI
 {
@@ -118,7 +121,12 @@ namespace AZ::RHI
         RHI::XRRenderingInterface* GetXRSystem() const;
 
         //! Flag indicating if swapchain recreation is needed at the end of the frame.
+        //! The present queue thread writes this while the game thread reads it.
+#if defined(CARBONATED)
+        AZStd::atomic<bool> m_pendingRecreation{ false };
+#else
         bool m_pendingRecreation = false;
+#endif
     private:
 
         bool ValidateDescriptor(const SwapChainDescriptor& descriptor) const;

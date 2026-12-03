@@ -28,6 +28,7 @@
 
 #include <android_native_app_glue.h>
 #if defined(CARBONATED)
+#include <AzCore/Android/AndroidWindowGeneration.h>
 #include <AzCore/Android/PausedLooperPoll.h>
 #endif
 
@@ -189,6 +190,17 @@ namespace
 
     NativeEventDispatcher g_eventDispatcher;
     bool g_windowInitialized = false;
+#if defined(CARBONATED)
+    // IsRunning is the AND of these. TERM_WINDOW only clears the window, so a
+    // rotation (TERM then INIT, no PAUSE/RESUME) does not park the loop forever.
+    bool g_activityResumed = true;
+    bool g_windowPresent = false;
+
+    void SetRunningFromWindowState(AZ::Android::AndroidEnv* pAndroidEnv)
+    {
+        pAndroidEnv->SetIsRunning(g_activityResumed && g_windowPresent);
+    }
+#endif
 
 
     void OnPostAppStart()
@@ -250,7 +262,8 @@ namespace
             case APP_CMD_GAINED_FOCUS:
             {
 #if defined(CARBONATED)
-                androidEnv->SetIsRunning(true);
+                g_activityResumed = true;
+                SetRunningFromWindowState(androidEnv);
 #endif
                 AzFramework::AndroidLifecycleEvents::Bus::Broadcast(
                     &AzFramework::AndroidLifecycleEvents::Bus::Events::OnGainedFocus);
@@ -268,7 +281,12 @@ namespace
             {
                 AzFramework::AndroidLifecycleEvents::Bus::Broadcast(
                     &AzFramework::AndroidLifecycleEvents::Bus::Events::OnPause);
+#if defined(CARBONATED)
+                g_activityResumed = false;
+                SetRunningFromWindowState(androidEnv);
+#else
                 androidEnv->SetIsRunning(false);
+#endif
             }
             break;
 
@@ -295,6 +313,10 @@ namespace
             {
                 g_windowInitialized = true;
                 androidEnv->SetWindow(appState->window);
+#if defined(CARBONATED)
+                g_windowPresent = appState->window != nullptr;
+                SetRunningFromWindowState(androidEnv);
+#endif
 
                 AzFramework::AndroidLifecycleEvents::Bus::Broadcast(
                     &AzFramework::AndroidLifecycleEvents::Bus::Events::OnWindowInit);
@@ -304,18 +326,13 @@ namespace
             case APP_CMD_TERM_WINDOW:
             {
 #if defined(CARBONATED)
-                // Drain queued vkQueuePresentKHR calls before anyone drops the window.
-                // The NDK glue (android_native_app_glue.c, compiled in via
-                // native_app_glue_include.c) runs android_app_post_exec_cmd(APP_CMD_TERM_WINDOW)
-                // only after this handler returns. That post_exec is what sets
-                // android_app->window to null and unblocks onNativeWindowDestroyed,
-                // after which the framework destroys the ANativeWindow.
-                //
-                // Left as-is: the glue does not cover a driver thread that keeps using
-                // the window after vkQueuePresentKHR has returned (Mali/Swappy can
-                // signal the buffer queue that way). Forking the NDK glue to wait for
-                // that would have to be rebased on every NDK upgrade. Swapchain
-                // teardown already does DeviceWaitIdle when it destroys the VkSwapchainKHR.
+                // New generation before the glue drops the window. Android may reuse
+                // the ANativeWindow* on the next INIT_WINDOW.
+                AZ::Android::BumpWindowGeneration();
+                // Drain queued vkQueuePresentKHR calls, then DeviceWaitIdle, before
+                // anyone drops the window. The NDK glue runs post_exec(TERM_WINDOW)
+                // only after this handler returns, which is what lets the framework
+                // destroy the ANativeWindow. The glue is not vendored.
                 AzFramework::AndroidLifecycleEvents::Bus::Broadcast(
                     &AzFramework::AndroidLifecycleEvents::Bus::Events::OnWindowTerminating);
 #endif
@@ -324,9 +341,10 @@ namespace
 
                 androidEnv->SetWindow(nullptr);
 #if defined(CARBONATED)
-                // On some devices, in some cases, the APP_CMD_TERM_WINDOW
-                // message may arrive before APP_CMD_PAUSE
-                androidEnv->SetIsRunning(false);
+                // TERM can arrive before PAUSE. Only the window bit changes here.
+                // A rotation is TERM then INIT with no PAUSE, and must tick again.
+                g_windowPresent = false;
+                SetRunningFromWindowState(androidEnv);
 #endif
             }
             break;
@@ -407,7 +425,13 @@ void android_main(android_app* appState)
 
         AZ::Android::AndroidEnv* androidEnv = AZ::Android::AndroidEnv::Get();
         appState->userData = androidEnv;
+#if defined(CARBONATED)
+        g_activityResumed = true;
+        g_windowPresent = false;
+        SetRunningFromWindowState(androidEnv);
+#else
         androidEnv->SetIsRunning(true);
+#endif
     }
 
     // sync the window creation
