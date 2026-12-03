@@ -149,11 +149,12 @@ namespace AZ
             void UpdateBounds(const DecalHandle handle);
 #if defined(CARBONATED)
             void LogDecalDebugInfo(const AZStd::string& text, const DecalLocation& decalLocation) const;
-            // A helper function to check if the vector contains NaN or not. NaN can cause issues for GPU culling and sorting.
+            // CARBONATED: true when every component is finite. NaN or Inf breaks GPU culling and the
+            // CullDecals sort. `x == x` is compiled out under -ffast-math (__FAST_MATH__); Vector3::IsFinite
+            // uses AZ::IsFiniteFloat, which tests the exponent bits.
             bool IsVectorValid(const AZ::Vector3& vec) const
             {
-                // IEEE 754: NaN is the only value that does not equal itself.
-                return (vec.GetX() == vec.GetX()) && (vec.GetY() == vec.GetY()) && (vec.GetZ() == vec.GetZ());
+                return vec.IsFinite();
             }
 #endif
 

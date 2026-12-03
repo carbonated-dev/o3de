@@ -7,6 +7,7 @@
  */
 
 #include <CoreLights/SimplePointLightFeatureProcessor.h>
+#include <FiniteDistanceSort.h>
 #include <CoreLights/SpotLightUtils.h>
 
 #include <AzCore/Math/Vector3.h>
@@ -172,6 +173,13 @@ namespace AZ
         {
             AZ_Assert(handle.IsValid(), "Invalid LightHandle passed to SimplePointLightFeatureProcessor::SetPosition().");
 
+#if defined(CARBONATED)
+            if (!lightPosition.IsFinite())
+            {
+                AZ_WarningOnce("SimplePointLightFeatureProcessor", false, "SetPosition rejected: non-finite position.");
+                return;
+            }
+#endif
             AZStd::array<float, 3>& position = m_lightData.GetData<0>(handle.GetIndex()).m_position;
             lightPosition.StoreToFloat3(position.data());
             m_lightData.GetData<1>(handle.GetIndex()).SetCenter(lightPosition);
@@ -248,7 +256,12 @@ namespace AZ
             // Initialize with all the simple point light indices
             std::iota(sortedLights.begin(), sortedLights.end(), 0);
             // Only sort if we are going to limit the number of visible decals
+#if defined(CARBONATED)
+            const bool sortedByDistance = numVisibleLights < dataVector.size();
+            if (sortedByDistance)
+#else
             if (numVisibleLights < dataVector.size())
+#endif
             {
                 AZ::Vector3 viewPos = view->GetViewToWorldMatrix().GetTranslation();
                 AZStd::sort(
@@ -256,9 +269,16 @@ namespace AZ
                     sortedLights.end(),
                     [&dataVector, &viewPos](uint32_t lhs, uint32_t rhs)
                     {
+#if defined(CARBONATED)
+                        // Same -ffast-math sort crash as DecalTextureArrayFeatureProcessor::CullDecals.
+                        // Non-finite positions sort to the back; finite lights stay nearest-first.
+                        return FinitePositionNearer(
+                            dataVector[lhs].m_position.data(), dataVector[rhs].m_position.data(), viewPos);
+#else
                         float d1 = (AZ::Vector3::CreateFromFloat3(dataVector[lhs].m_position.data()) - viewPos).GetLengthSq();
                         float d2 = (AZ::Vector3::CreateFromFloat3(dataVector[rhs].m_position.data()) - viewPos).GetLengthSq();
                         return d1 < d2;
+#endif
                     });
             }
 
@@ -268,6 +288,23 @@ namespace AZ
             for (uint32_t i = 0; i < sortedLights.size() && visibilityBuffer.size() < numVisibleLights; ++i)
             {
                 uint32_t dataIndex = sortedLights[i];
+#if defined(CARBONATED)
+                const DistanceCullAction cullAction =
+                    LightDistanceCullAction(dataVector[dataIndex].m_position.data(), sortedByDistance);
+                if (cullAction != DistanceCullAction::Include)
+                {
+                    AZ_WarningOnce(
+                        "SimplePointLightFeatureProcessor",
+                        false,
+                        "CullLights skipped non-finite light position at index %u.",
+                        dataIndex);
+                    if (cullAction == DistanceCullAction::Stop)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+#endif
                 const auto& bound = dataBoundsVector[dataIndex];
                 // Do the actual culling per light and only add the indices for the visible ones.
                 if (AZ::ShapeIntersection::Overlaps(viewFrustum, bound))

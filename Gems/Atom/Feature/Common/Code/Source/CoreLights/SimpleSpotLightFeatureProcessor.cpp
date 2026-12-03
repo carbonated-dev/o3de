@@ -7,6 +7,7 @@
  */
 
 #include <CoreLights/SimpleSpotLightFeatureProcessor.h>
+#include <FiniteDistanceSort.h>
 #include <CoreLights/SpotLightUtils.h>
 #include <Atom/Feature/CoreLights/CoreLightsConstants.h>
 #include <Atom/Feature/Mesh/MeshFeatureProcessor.h>
@@ -250,6 +251,15 @@ namespace AZ
         {
             AZ_Assert(handle.IsValid(), "Invalid LightHandle passed to SimpleSpotLightFeatureProcessor::SetTransform().");
 
+#if defined(CARBONATED)
+            if (!transform.GetTranslation().IsFinite() || !transform.GetRotation().IsFinite() ||
+                !AZ::IsFiniteFloat(transform.GetUniformScale()))
+            {
+                AZ_WarningOnce(
+                    "SimpleSpotLightFeatureProcessor", false, "SetTransform rejected: non-finite position, rotation, or scale.");
+                return;
+            }
+#endif
             m_lightData.GetData<1>(handle.GetIndex()).m_transform = transform;
 
             auto newDirection = transform.GetBasisZ();
@@ -482,7 +492,12 @@ namespace AZ
             // Initialize with all the simple spot light indices
             std::iota(sortedLights.begin(), sortedLights.end(), 0);
             // Only sort if we are going to limit the number of visible decals
+#if defined(CARBONATED)
+            const bool sortedByDistance = numVisibleLights < dataVector.size();
+            if (sortedByDistance)
+#else
             if (numVisibleLights < dataVector.size())
+#endif
             {
                 AZ::Vector3 viewPos = view->GetViewToWorldMatrix().GetTranslation();
                 AZStd::sort(
@@ -490,9 +505,16 @@ namespace AZ
                     sortedLights.end(),
                     [&dataVector, &viewPos](uint32_t lhs, uint32_t rhs)
                     {
+#if defined(CARBONATED)
+                        // Same -ffast-math sort crash as DecalTextureArrayFeatureProcessor::CullDecals.
+                        // Non-finite positions sort to the back; finite lights stay nearest-first.
+                        return FinitePositionNearer(
+                            dataVector[lhs].m_position.data(), dataVector[rhs].m_position.data(), viewPos);
+#else
                         float d1 = (AZ::Vector3::CreateFromFloat3(dataVector[lhs].m_position.data()) - viewPos).GetLengthSq();
                         float d2 = (AZ::Vector3::CreateFromFloat3(dataVector[rhs].m_position.data()) - viewPos).GetLengthSq();
                         return d1 < d2;
+#endif
                     });
             }
 
@@ -503,6 +525,22 @@ namespace AZ
             {
                 uint32_t dataIndex = sortedLights[i];
                 const auto& lightData = dataVector[dataIndex];
+#if defined(CARBONATED)
+                const DistanceCullAction cullAction = LightDistanceCullAction(lightData.m_position.data(), sortedByDistance);
+                if (cullAction != DistanceCullAction::Include)
+                {
+                    AZ_WarningOnce(
+                        "SimpleSpotLightFeatureProcessor",
+                        false,
+                        "CullLights skipped non-finite light position at index %u.",
+                        dataIndex);
+                    if (cullAction == DistanceCullAction::Stop)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+#endif
                 float radius = LightCommon::GetRadiusFromInvRadiusSquared(abs(lightData.m_invAttenuationRadiusSquared));
                 AZ::Vector3 position = AZ::Vector3::CreateFromFloat3(lightData.m_position.data());
                 

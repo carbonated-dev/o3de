@@ -7,6 +7,7 @@
  */
 
 #include <Decals/DecalTextureArrayFeatureProcessor.h>
+#include <FiniteDistanceSort.h>
 #include <Atom/Feature/CoreLights/LightCommon.h>
 #include <Atom/Feature/Mesh/MeshCommon.h>
 #include <Atom/Feature/Mesh/MeshFeatureProcessor.h>
@@ -274,6 +275,18 @@ namespace AZ
 #endif
             if (handle.IsValid())
             {
+#if defined(CARBONATED)
+                if (!IsStoredFloat3Finite(data.m_position.data()) || !IsStoredFloat3Finite(data.m_halfSize.data()) ||
+                    !IsStoredFloat4Finite(data.m_quaternion.data()))
+                {
+                    AZ_WarningOnce(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "SetDecalData rejected: non-finite position, half-size, or orientation for handle %u.",
+                        handle.GetIndex());
+                    return;
+                }
+#endif
                 m_decalData.GetData<0>(handle.GetIndex()) = data;
                 m_deviceBufferNeedsUpdate = true;
             }
@@ -304,7 +317,7 @@ namespace AZ
 #if defined(CARBONATED)
                 if (!IsVectorValid(position))
                 {
-                    AZ_Warning("DecalTextureArrayFeatureProcessor", false, "SetDecalPosition rejected: NaN detected in position for handle %u.", handle.GetIndex());
+                    AZ_WarningOnce("DecalTextureArrayFeatureProcessor", false, "SetDecalPosition rejected: non-finite position for handle %u.", handle.GetIndex());
                     return;
                 }
 #endif
@@ -325,6 +338,15 @@ namespace AZ
             {
 #if defined(CARBONATED)
                 AZStd::unique_lock<AZStd::shared_mutex> writeLock(m_decalDataMutex);
+                if (!orientation.IsFinite())
+                {
+                    AZ_WarningOnce(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "SetDecalOrientation rejected: non-finite orientation for handle %u.",
+                        handle.GetIndex());
+                    return;
+                }
 #endif
                 orientation.StoreToFloat4(m_decalData.GetData<0>(handle.GetIndex()).m_quaternion.data());
                 m_deviceBufferNeedsUpdate = true;
@@ -375,6 +397,17 @@ namespace AZ
 #endif
             if (handle.IsValid())
             {
+#if defined(CARBONATED)
+                if (!IsVectorValid(halfSize))
+                {
+                    AZ_WarningOnce(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "SetDecalHalfSize rejected: non-finite half-size for handle %u.",
+                        handle.GetIndex());
+                    return;
+                }
+#endif
                 halfSize.StoreToFloat3(m_decalData.GetData<0>(handle.GetIndex()).m_halfSize.data());
                 UpdateBounds(handle);
                 m_deviceBufferNeedsUpdate = true;
@@ -453,9 +486,30 @@ namespace AZ
             {
 #if defined(CARBONATED)
                 // We don't lock SetDecalTransform, the other SetDecal functions used will handle their own locks.
-                if (!IsVectorValid(world.GetTranslation()))
+                // Check the stored inputs before the half-size multiply. A test of that product can be
+                // compiled out under -ffast-math because the compiler treats the arithmetic as finite.
+                const float uniformScale = world.GetUniformScale();
+                if (!IsVectorValid(world.GetTranslation()) || !IsVectorValid(nonUniformScale) ||
+                    !AZ::IsFiniteFloat(uniformScale) || !world.GetRotation().IsFinite())
                 {
-                    AZ_Error("DecalTextureArrayFeatureProcessor", false, "SetDecalTransform rejected: NaN detected in world translation for handle %u.", handle.GetIndex());
+                    AZ_ErrorOnce(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "SetDecalTransform rejected: non-finite translation, scale, or orientation for handle %u.",
+                        handle.GetIndex());
+                    return;
+                }
+                // Finite inputs can still overflow the half-size product to Inf. Reject that before
+                // any setter runs so position and orientation are not applied without the new size.
+                if (FloatProductOverflows(nonUniformScale.GetX(), uniformScale) ||
+                    FloatProductOverflows(nonUniformScale.GetY(), uniformScale) ||
+                    FloatProductOverflows(nonUniformScale.GetZ(), uniformScale))
+                {
+                    AZ_ErrorOnce(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "SetDecalTransform rejected: half-size would overflow for handle %u.",
+                        handle.GetIndex());
                     return;
                 }
 #endif
@@ -737,29 +791,10 @@ namespace AZ
                     sortedDecals.end(),
                     [&dataVector, &viewPos](uint32_t lhs, uint32_t rhs)
                     {
-                        // It's possible that d1 or d2 could be NaN if the decal position data is invalid. We need to handle this case to
-                        // avoid undefined behavior in sorting and potential crashes. In this implementation, we will treat NaN values as
-                        // greater than any valid number, which effectively pushes decals with invalid positions to the end of the sorted
-                        // list.
-                        float d1 = (AZ::Vector3::CreateFromFloat3(dataVector[lhs].m_position.data()) - viewPos).GetLengthSq();
-                        float d2 = (AZ::Vector3::CreateFromFloat3(dataVector[rhs].m_position.data()) - viewPos).GetLengthSq();
-
-                        // The check: NaN is not equal to itself. IEEE 754 floating point standard defines that any comparison with NaN
-                        // should return false, except for != which returns true. So this is a common way to check for NaN values.
-                        bool d1Invalid = (d1 != d1);
-                        bool d2Invalid = (d2 != d2);
-
-                        if (d1Invalid || d2Invalid)
-                        {
-                            // Log the error using standard O3DE logging
-                            AZ_Printf("DecalTextureArrayFeatureProcessor", "Decal Math Error: NaN detected! Indices: %u, %u", lhs, rhs);
-
-                            // Strict Weak Ordering requires a consistent result.
-                            // This pushes invalid entries to the back.
-                            return d1Invalid < d2Invalid;
-                        }
-
-                        return d1 < d2;
+                        // FinitePositionNearer tests stored components before any arithmetic.
+                        // -ffast-math deletes `d != d`, and a NaN distance is not a strict weak order.
+                        return FinitePositionNearer(
+                            dataVector[lhs].m_position.data(), dataVector[rhs].m_position.data(), viewPos);
                     });
             }
 #else
@@ -786,6 +821,32 @@ namespace AZ
             {
                 uint32_t dataIndex = sortedDecals[i];
                 const auto& decalData = dataVector[dataIndex];
+
+#if defined(CARBONATED)
+                // Non-finite positions are a suffix of the distance sort. Do not build an Obb or run
+                // Overlaps on them: a passing test would upload the index and the shader would read NaN.
+                const float* pPosition = decalData.m_position.data();
+                const float* pHalfSize = decalData.m_halfSize.data();
+                const float* pOrientation = decalData.m_quaternion.data();
+                const DistanceCullAction cullAction = DecalDistanceCullAction(pPosition, pHalfSize, pOrientation);
+                if (cullAction != DistanceCullAction::Include)
+                {
+                    AZ_WarningOnce(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "CullDecals skipped non-finite decal %u (position %s, half-size %s, orientation %s).",
+                        dataIndex,
+                        IsStoredFloat3Finite(pPosition) ? "finite" : "non-finite",
+                        IsStoredFloat3Finite(pHalfSize) ? "finite" : "non-finite",
+                        IsStoredFloat4Finite(pOrientation) ? "finite" : "non-finite");
+                    // Stop: non-finite positions are a suffix. Skip: bad half-size or orientation.
+                    if (cullAction == DistanceCullAction::Stop)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+#endif
 
 #if defined(CARBONATED) && defined(CARBONATED_DECAL_VISTOGGLE)
                 // In lieu of a visibility toggle, prevent sending decals to the GPU that are not visible
