@@ -304,7 +304,7 @@ namespace AZ
 #if defined(CARBONATED)
                 if (!IsVectorValid(position))
                 {
-                    AZ_Warning("DecalTextureArrayFeatureProcessor", false, "SetDecalPosition rejected: NaN detected in position for handle %u.", handle.GetIndex());
+                    AZ_Warning("DecalTextureArrayFeatureProcessor", false, "SetDecalPosition rejected: non-finite position for handle %u.", handle.GetIndex());
                     return;
                 }
 #endif
@@ -455,7 +455,7 @@ namespace AZ
                 // We don't lock SetDecalTransform, the other SetDecal functions used will handle their own locks.
                 if (!IsVectorValid(world.GetTranslation()))
                 {
-                    AZ_Error("DecalTextureArrayFeatureProcessor", false, "SetDecalTransform rejected: NaN detected in world translation for handle %u.", handle.GetIndex());
+                    AZ_Error("DecalTextureArrayFeatureProcessor", false, "SetDecalTransform rejected: non-finite world translation for handle %u.", handle.GetIndex());
                     return;
                 }
 #endif
@@ -737,28 +737,27 @@ namespace AZ
                     sortedDecals.end(),
                     [&dataVector, &viewPos](uint32_t lhs, uint32_t rhs)
                     {
-                        // It's possible that d1 or d2 could be NaN if the decal position data is invalid. We need to handle this case to
-                        // avoid undefined behavior in sorting and potential crashes. In this implementation, we will treat NaN values as
-                        // greater than any valid number, which effectively pushes decals with invalid positions to the end of the sorted
-                        // list.
-                        float d1 = (AZ::Vector3::CreateFromFloat3(dataVector[lhs].m_position.data()) - viewPos).GetLengthSq();
-                        float d2 = (AZ::Vector3::CreateFromFloat3(dataVector[rhs].m_position.data()) - viewPos).GetLengthSq();
-
-                        // The check: NaN is not equal to itself. IEEE 754 floating point standard defines that any comparison with NaN
-                        // should return false, except for != which returns true. So this is a common way to check for NaN values.
-                        bool d1Invalid = (d1 != d1);
-                        bool d2Invalid = (d2 != d2);
-
-                        if (d1Invalid || d2Invalid)
+                        // CARBONATED: Android passes -ffast-math, so Clang predefines __FAST_MATH__ and deletes
+                        // `d != d`. A NaN distance is not a strict weak order, and libc++ introsort then reads
+                        // past this index array. Test the stored components before any arithmetic. Non-finite
+                        // positions sort to the back; finite decals stay nearest-first.
+                        const float* pLhsPos = dataVector[lhs].m_position.data();
+                        const float* pRhsPos = dataVector[rhs].m_position.data();
+                        const bool lhsFinite =
+                            AZ::IsFiniteFloat(pLhsPos[0]) && AZ::IsFiniteFloat(pLhsPos[1]) && AZ::IsFiniteFloat(pLhsPos[2]);
+                        const bool rhsFinite =
+                            AZ::IsFiniteFloat(pRhsPos[0]) && AZ::IsFiniteFloat(pRhsPos[1]) && AZ::IsFiniteFloat(pRhsPos[2]);
+                        if (lhsFinite != rhsFinite)
                         {
-                            // Log the error using standard O3DE logging
-                            AZ_Printf("DecalTextureArrayFeatureProcessor", "Decal Math Error: NaN detected! Indices: %u, %u", lhs, rhs);
-
-                            // Strict Weak Ordering requires a consistent result.
-                            // This pushes invalid entries to the back.
-                            return d1Invalid < d2Invalid;
+                            return lhsFinite;
+                        }
+                        if (!lhsFinite)
+                        {
+                            return false;
                         }
 
+                        float d1 = (AZ::Vector3::CreateFromFloat3(pLhsPos) - viewPos).GetLengthSq();
+                        float d2 = (AZ::Vector3::CreateFromFloat3(pRhsPos) - viewPos).GetLengthSq();
                         return d1 < d2;
                     });
             }

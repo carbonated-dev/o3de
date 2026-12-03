@@ -490,9 +490,31 @@ namespace AZ
                     sortedLights.end(),
                     [&dataVector, &viewPos](uint32_t lhs, uint32_t rhs)
                     {
+#if defined(CARBONATED)
+                        // Same -ffast-math sort crash as DecalTextureArrayFeatureProcessor::CullDecals.
+                        // Non-finite positions sort to the back; finite lights stay nearest-first.
+                        const float* pLhsPos = dataVector[lhs].m_position.data();
+                        const float* pRhsPos = dataVector[rhs].m_position.data();
+                        const bool lhsFinite =
+                            AZ::IsFiniteFloat(pLhsPos[0]) && AZ::IsFiniteFloat(pLhsPos[1]) && AZ::IsFiniteFloat(pLhsPos[2]);
+                        const bool rhsFinite =
+                            AZ::IsFiniteFloat(pRhsPos[0]) && AZ::IsFiniteFloat(pRhsPos[1]) && AZ::IsFiniteFloat(pRhsPos[2]);
+                        if (lhsFinite != rhsFinite)
+                        {
+                            return lhsFinite;
+                        }
+                        if (!lhsFinite)
+                        {
+                            return false;
+                        }
+                        float d1 = (AZ::Vector3::CreateFromFloat3(pLhsPos) - viewPos).GetLengthSq();
+                        float d2 = (AZ::Vector3::CreateFromFloat3(pRhsPos) - viewPos).GetLengthSq();
+                        return d1 < d2;
+#else
                         float d1 = (AZ::Vector3::CreateFromFloat3(dataVector[lhs].m_position.data()) - viewPos).GetLengthSq();
                         float d2 = (AZ::Vector3::CreateFromFloat3(dataVector[rhs].m_position.data()) - viewPos).GetLengthSq();
                         return d1 < d2;
+#endif
                     });
             }
 
