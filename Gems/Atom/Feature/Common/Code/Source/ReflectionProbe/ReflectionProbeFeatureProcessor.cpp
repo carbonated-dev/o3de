@@ -27,14 +27,14 @@ namespace AZ
 #if defined(CARBONATED)
         namespace
         {
-            // Descending inner-volume order. A NaN half-length makes the product NaN, and
-            // `size1 > size2` is then not a strict weak order. -ffast-math deletes `x != x`,
-            // so test the stored half-lengths with Vector3::IsFinite before multiplying.
+            // Descending inner-volume order. A NaN half-length, position, or rotation makes
+            // the product unordered. -ffast-math deletes `x != x`, so use Obb::IsFinite
+            // (exponent bits on position, rotation, and half-lengths) before multiplying.
             // Finite probes keep largest-first. Non-finite probes sort last.
             bool LargerFiniteProbeVolumeFirst(const Obb& lhs, const Obb& rhs)
             {
-                const bool lhsFinite = lhs.GetHalfLengths().IsFinite();
-                const bool rhsFinite = rhs.GetHalfLengths().IsFinite();
+                const bool lhsFinite = lhs.IsFinite();
+                const bool rhsFinite = rhs.IsFinite();
                 if (lhsFinite != rhsFinite)
                 {
                     return lhsFinite;
@@ -222,7 +222,14 @@ namespace AZ
         {
             ReflectionProbePtr reflectionProbe = AZStd::make_shared<ReflectionProbe>();
             reflectionProbe->Init(GetParentScene(), &m_reflectionRenderData);
+#if defined(CARBONATED)
+            if (!reflectionProbe->SetTransform(transform))
+            {
+                return ReflectionProbeHandle::CreateNull();
+            }
+#else
             reflectionProbe->SetTransform(transform);
+#endif
             reflectionProbe->SetUseParallaxCorrection(useParallaxCorrection);
 
             m_reflectionProbes.push_back(reflectionProbe);
@@ -261,8 +268,15 @@ namespace AZ
                 return;
             }
 
+#if defined(CARBONATED)
+            if (m_reflectionProbeMap[handle]->SetOuterExtents(outerExtents))
+            {
+                m_probeSortRequired = true;
+            }
+#else
             m_reflectionProbeMap[handle]->SetOuterExtents(outerExtents);
             m_probeSortRequired = true;
+#endif
         }
 
         AZ::Vector3 ReflectionProbeFeatureProcessor::GetOuterExtents(const ReflectionProbeHandle& handle) const
@@ -283,8 +297,15 @@ namespace AZ
                 return;
             }
 
+#if defined(CARBONATED)
+            if (m_reflectionProbeMap[handle]->SetInnerExtents(innerExtents))
+            {
+                m_probeSortRequired = true;
+            }
+#else
             m_reflectionProbeMap[handle]->SetInnerExtents(innerExtents);
             m_probeSortRequired = true;
+#endif
         }
 
         AZ::Vector3 ReflectionProbeFeatureProcessor::GetInnerExtents(const ReflectionProbeHandle& handle) const
@@ -327,8 +348,15 @@ namespace AZ
                 return;
             }
 
+#if defined(CARBONATED)
+            if (m_reflectionProbeMap[handle]->SetTransform(transform))
+            {
+                m_probeSortRequired = true;
+            }
+#else
             m_reflectionProbeMap[handle]->SetTransform(transform);
             m_probeSortRequired = true;
+#endif
         }
 
         AZ::Transform ReflectionProbeFeatureProcessor::GetTransform(const ReflectionProbeHandle& handle) const
@@ -528,6 +556,18 @@ namespace AZ
                                     && reflectionProbe->GetCubeMapImage()
                                     && reflectionProbe->GetCubeMapImage()->IsInitialized())
                                 {
+#if defined(CARBONATED)
+                                    // A non-finite inner volume sorts last, and mesh binding uses
+                                    // handles.back() as the most influential probe. Do not return it.
+                                    if (!reflectionProbe->HasFiniteBounds())
+                                    {
+                                        AZ_WarningOnce(
+                                            "ReflectionProbeFeatureProcessor",
+                                            false,
+                                            "FindReflectionProbes skipped a non-finite reflection probe.");
+                                        continue;
+                                    }
+#endif
                                     if (!filter || filter(reflectionProbe.get()))
                                     {
                                         reflectionProbeHandles.push_back(uuid);
