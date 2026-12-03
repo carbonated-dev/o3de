@@ -9,6 +9,9 @@
 #include <RHI/Device.h>
 #include <RHI/PipelineLibrary.h>
 #include <Atom/RHI.Reflect/VkAllocator.h>
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+#include <RHI/PipelineCreateSerialize.h>
+#endif
 
 namespace AZ
 {
@@ -42,6 +45,11 @@ namespace AZ
                 createInfo.pInitialData = descriptor.m_serializedData->GetData().data();
             }
 
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            // CreatePipelineCache(pInitialData) deserializes Mali shader binaries on each
+            // job thread. That init sits under PipelineStateCache's shared lock.
+            PipelineCreateSerializeScope pipelineCreateSerializeScope(device.GetPhysicalDevice().GetDescriptor().m_vendorId);
+#endif
             const VkResult result = device.GetContext().CreatePipelineCache(
                 device.GetNativeDevice(), &createInfo, VkSystemAllocator::Get(), &m_nativePipelineCache);
             AssertSuccess(result);
@@ -77,6 +85,9 @@ namespace AZ
                 pipelineCaches.emplace_back(library->GetNativePipelineCache());
             }
 
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+            PipelineCreateSerializeScope pipelineCreateSerializeScope(device.GetPhysicalDevice().GetDescriptor().m_vendorId);
+#endif
             const VkResult result = device.GetContext().MergePipelineCaches(
                 device.GetNativeDevice(), m_nativePipelineCache, static_cast<uint32_t>(pipelineCaches.size()), pipelineCaches.data());
             AssertSuccess(result);
@@ -89,7 +100,15 @@ namespace AZ
             auto& device = static_cast<Device&>(GetDevice());
 
             size_t dataSize = 0;
-            VkResult result = device.GetContext().GetPipelineCacheData(device.GetNativeDevice(), m_nativePipelineCache, &dataSize, nullptr);
+            VkResult result = VK_SUCCESS;
+            {
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+                // GetSerializedData runs after the pipeline-cache mutex is dropped, so this
+                // can overlap vkCreate*Pipelines.
+                PipelineCreateSerializeScope pipelineCreateSerializeScope(device.GetPhysicalDevice().GetDescriptor().m_vendorId);
+#endif
+                result = device.GetContext().GetPipelineCacheData(device.GetNativeDevice(), m_nativePipelineCache, &dataSize, nullptr);
+            }
             AssertSuccess(result);
             if (result != VK_SUCCESS)
             {
@@ -97,7 +116,12 @@ namespace AZ
             }
 
             AZStd::vector<uint8_t> data(dataSize);
-            result = device.GetContext().GetPipelineCacheData(device.GetNativeDevice(), m_nativePipelineCache, &dataSize, data.data());
+            {
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+                PipelineCreateSerializeScope pipelineCreateSerializeScope(device.GetPhysicalDevice().GetDescriptor().m_vendorId);
+#endif
+                result = device.GetContext().GetPipelineCacheData(device.GetNativeDevice(), m_nativePipelineCache, &dataSize, data.data());
+            }
             AssertSuccess(result);
 
             return RHI::PipelineLibraryData::Create(AZStd::move(data));
