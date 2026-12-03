@@ -110,6 +110,7 @@ set(FILES
     Source/RHI/RayTracingPipeline.h
     Source/RHI/Pipeline.cpp
     Source/RHI/Pipeline.h
+    Source/RHI/PipelineCreateSerialize.h
     Source/RHI/PipelineLibrary.cpp
     Source/RHI/PipelineLibrary.h
     Source/RHI/PipelineState.cpp
