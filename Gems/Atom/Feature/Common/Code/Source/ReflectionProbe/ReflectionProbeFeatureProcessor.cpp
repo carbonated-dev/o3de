@@ -7,6 +7,7 @@
  */
 
 #include <ReflectionProbe/ReflectionProbeFeatureProcessor.h>
+#include <ReflectionProbe/ProbeVolumeSort.h>
 
 #include <AzCore/Serialization/SerializeContext.h>
 #include <Atom/RPI.Public/RPIUtils.h>
@@ -142,12 +143,17 @@ namespace AZ
                 // sort the probes by descending inner volume size, so the smallest volumes are rendered last
                 auto sortFn = [](ReflectionProbePtr const& probe1, ReflectionProbePtr const& probe2) -> bool
                 {
+#if defined(CARBONATED)
+                    return LargerFiniteProbeVolumeFirst(
+                        probe1->GetInnerObbWs(), probe1->GetOuterObbWs(), probe2->GetInnerObbWs(), probe2->GetOuterObbWs());
+#else
                     const Obb& obb1 = probe1->GetInnerObbWs();
                     const Obb& obb2 = probe2->GetInnerObbWs();
                     float size1 = obb1.GetHalfLengthX() * obb1.GetHalfLengthZ() * obb1.GetHalfLengthY();
                     float size2 = obb2.GetHalfLengthX() * obb2.GetHalfLengthZ() * obb2.GetHalfLengthY();
 
                     return (size1 > size2);
+#endif
                 };
 
                 AZStd::sort(m_reflectionProbes.begin(), m_reflectionProbes.end(), sortFn);
@@ -191,7 +197,14 @@ namespace AZ
         {
             ReflectionProbePtr reflectionProbe = AZStd::make_shared<ReflectionProbe>();
             reflectionProbe->Init(GetParentScene(), &m_reflectionRenderData);
+#if defined(CARBONATED)
+            if (!reflectionProbe->SetTransform(transform))
+            {
+                return ReflectionProbeHandle::CreateNull();
+            }
+#else
             reflectionProbe->SetTransform(transform);
+#endif
             reflectionProbe->SetUseParallaxCorrection(useParallaxCorrection);
 
             m_reflectionProbes.push_back(reflectionProbe);
@@ -230,8 +243,15 @@ namespace AZ
                 return;
             }
 
+#if defined(CARBONATED)
+            if (m_reflectionProbeMap[handle]->SetOuterExtents(outerExtents))
+            {
+                m_probeSortRequired = true;
+            }
+#else
             m_reflectionProbeMap[handle]->SetOuterExtents(outerExtents);
             m_probeSortRequired = true;
+#endif
         }
 
         AZ::Vector3 ReflectionProbeFeatureProcessor::GetOuterExtents(const ReflectionProbeHandle& handle) const
@@ -252,8 +272,15 @@ namespace AZ
                 return;
             }
 
+#if defined(CARBONATED)
+            if (m_reflectionProbeMap[handle]->SetInnerExtents(innerExtents))
+            {
+                m_probeSortRequired = true;
+            }
+#else
             m_reflectionProbeMap[handle]->SetInnerExtents(innerExtents);
             m_probeSortRequired = true;
+#endif
         }
 
         AZ::Vector3 ReflectionProbeFeatureProcessor::GetInnerExtents(const ReflectionProbeHandle& handle) const
@@ -296,8 +323,15 @@ namespace AZ
                 return;
             }
 
+#if defined(CARBONATED)
+            if (m_reflectionProbeMap[handle]->SetTransform(transform))
+            {
+                m_probeSortRequired = true;
+            }
+#else
             m_reflectionProbeMap[handle]->SetTransform(transform);
             m_probeSortRequired = true;
+#endif
         }
 
         AZ::Transform ReflectionProbeFeatureProcessor::GetTransform(const ReflectionProbeHandle& handle) const
@@ -497,6 +531,19 @@ namespace AZ
                                     && reflectionProbe->GetCubeMapImage()
                                     && reflectionProbe->GetCubeMapImage()->IsInitialized())
                                 {
+#if defined(CARBONATED)
+                                    // A non-finite inner volume sorts last, and mesh binding uses
+                                    // handles.back() as the most influential probe. Do not return it.
+                                    if (!ProbeObbsAreBindable(reflectionProbe->GetInnerObbWs(), reflectionProbe->GetOuterObbWs()) ||
+                                        !reflectionProbe->HasFiniteBounds())
+                                    {
+                                        AZ_WarningOnce(
+                                            "ReflectionProbeFeatureProcessor",
+                                            false,
+                                            "FindReflectionProbes skipped a non-finite reflection probe.");
+                                        continue;
+                                    }
+#endif
                                     if (!filter || filter(reflectionProbe.get()))
                                     {
                                         reflectionProbeHandles.push_back(uuid);
@@ -511,12 +558,20 @@ namespace AZ
             // sort the probes by descending inner volume size
             auto sortFn = [&](const ReflectionProbeHandle& handle1, const ReflectionProbeHandle& handle2) -> bool
             {
+#if defined(CARBONATED)
+                return LargerFiniteProbeVolumeFirst(
+                    m_reflectionProbeMap[handle1]->GetInnerObbWs(),
+                    m_reflectionProbeMap[handle1]->GetOuterObbWs(),
+                    m_reflectionProbeMap[handle2]->GetInnerObbWs(),
+                    m_reflectionProbeMap[handle2]->GetOuterObbWs());
+#else
                 const Obb& obb1 = m_reflectionProbeMap[handle1]->GetInnerObbWs();
                 const Obb& obb2 = m_reflectionProbeMap[handle2]->GetInnerObbWs();
                 float size1 = obb1.GetHalfLengthX() * obb1.GetHalfLengthZ() * obb1.GetHalfLengthY();
                 float size2 = obb2.GetHalfLengthX() * obb2.GetHalfLengthZ() * obb2.GetHalfLengthY();
 
                 return (size1 > size2);
+#endif
             };
 
             AZStd::sort(reflectionProbeHandles.begin(), reflectionProbeHandles.end(), sortFn);

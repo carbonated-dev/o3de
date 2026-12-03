@@ -78,13 +78,17 @@ namespace AZ
 
             const Vector3& GetPosition() const { return m_transform.GetTranslation(); }
             const AZ::Transform& GetTransform() const { return m_transform; }
-            void SetTransform(const AZ::Transform& transform);
+            bool SetTransform(const AZ::Transform& transform);
 
             const AZ::Vector3& GetOuterExtents() const { return m_outerExtents; }
-            void SetOuterExtents(const AZ::Vector3& outerExtents);
+            bool SetOuterExtents(const AZ::Vector3& outerExtents);
 
             const AZ::Vector3& GetInnerExtents() const { return m_innerExtents; }
-            void SetInnerExtents(const AZ::Vector3& innerExtents);
+            bool SetInnerExtents(const AZ::Vector3& innerExtents);
+
+            // Transform, extents, and both world OBBs are finite. Used to keep a NaN probe
+            // out of Simulate and out of the mesh-binding list.
+            bool HasFiniteBounds() const;
 
             const Obb& GetOuterObbWs() const { return m_outerObbWs; }
             const Obb& GetInnerObbWs() const { return m_innerObbWs; }

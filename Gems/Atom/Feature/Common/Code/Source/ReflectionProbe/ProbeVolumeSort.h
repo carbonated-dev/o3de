@@ -1,0 +1,46 @@
+/*
+ * Copyright (c) Contributors to the Open 3D Engine Project.
+ * For complete copyright and license terms please see the LICENSE at the root of this distribution.
+ *
+ * SPDX-License-Identifier: Apache-2.0 OR MIT
+ *
+ */
+
+#pragma once
+
+#include <AzCore/Math/Obb.h>
+
+namespace AZ
+{
+    namespace Render
+    {
+        // Obb::IsFinite covers position, rotation, and half-lengths. Both boxes must pass.
+        // A finite outer OBB with a NaN inner volume is not bindable.
+        inline bool ProbeObbsAreBindable(const Obb& innerObb, const Obb& outerObb)
+        {
+            return innerObb.IsFinite() && outerObb.IsFinite();
+        }
+
+        // Descending inner-volume order. Non-finite inner or outer OBBs sort last and compare
+        // equal, so the comparator stays a strict weak order under -ffast-math. The product
+        // runs only after both probes are bindable. Finite probes stay largest-first.
+        inline bool LargerFiniteProbeVolumeFirst(
+            const Obb& lhsInner, const Obb& lhsOuter, const Obb& rhsInner, const Obb& rhsOuter)
+        {
+            const bool lhsFinite = ProbeObbsAreBindable(lhsInner, lhsOuter);
+            const bool rhsFinite = ProbeObbsAreBindable(rhsInner, rhsOuter);
+            if (lhsFinite != rhsFinite)
+            {
+                return lhsFinite;
+            }
+            if (!lhsFinite)
+            {
+                return false;
+            }
+
+            const float lhsSize = lhsInner.GetHalfLengthX() * lhsInner.GetHalfLengthZ() * lhsInner.GetHalfLengthY();
+            const float rhsSize = rhsInner.GetHalfLengthX() * rhsInner.GetHalfLengthZ() * rhsInner.GetHalfLengthY();
+            return lhsSize > rhsSize;
+        }
+    } // namespace Render
+} // namespace AZ

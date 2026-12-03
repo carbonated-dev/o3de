@@ -7,6 +7,7 @@
  */
 
 #include <ReflectionProbe/ReflectionProbe.h>
+#include <ReflectionProbe/ProbeVolumeSort.h>
 #include <ReflectionProbe/ReflectionProbeFeatureProcessor.h>
 #include <Atom/RHI/RHISystemInterface.h>
 #include <Atom/RPI.Public/Pass/Pass.h>
@@ -73,6 +74,13 @@ namespace AZ
 
             m_meshFeatureProcessor->SetExcludeFromReflectionCubeMaps(m_visualizationMeshHandle, true);
             m_meshFeatureProcessor->SetTransform(m_visualizationMeshHandle, AZ::Transform::CreateIdentity());
+#if defined(CARBONATED)
+            // Default Obb members are uninitialized. A later finite check must not read them.
+            const Obb emptyObb = Obb::CreateFromPositionRotationAndHalfLengths(
+                Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3::CreateZero());
+            m_outerObbWs = emptyObb;
+            m_innerObbWs = emptyObb;
+#endif
 
             // We have to pre-load this asset before creating a material instance because the InstanceDatabase will attempt a blocking load which could deadlock,
             // particularly when slices are involved.
@@ -114,6 +122,15 @@ namespace AZ
 
         void ReflectionProbe::Simulate(uint32_t probeIndex)
         {
+#if defined(CARBONATED)
+            if (!HasFiniteBounds())
+            {
+                AZ_WarningOnce("ReflectionProbe", false, "Simulate skipped a non-finite reflection probe.");
+                // RemoveEntry is a no-op when the probe was never registered.
+                m_scene->GetCullingScene()->UnregisterCullable(m_cullable);
+                return;
+            }
+#endif
             CubeMapRenderer::Update();
 
             // track if we need to update culling based on changes to the draw packets or Srg
@@ -211,10 +228,21 @@ namespace AZ
             CubeMapRenderer::CheckAndRemovePipeline();
         }
 
-        void ReflectionProbe::SetTransform(const AZ::Transform& transform)
+        bool ReflectionProbe::SetTransform(const AZ::Transform& transform)
         {
+            // Check before dividing the stored extents by the previous scale. A NaN or 0
+            // scale poisons those extents even if the new transform is rejected afterwards.
+            const float previousScale = m_transform.GetUniformScale();
+#if defined(CARBONATED)
+            if (!transform.GetTranslation().IsFinite() || !transform.GetRotation().IsFinite() ||
+                !AZ::IsFiniteFloat(transform.GetUniformScale()) || !AZ::IsFiniteFloat(previousScale) || previousScale == 0.0f)
+            {
+                AZ_ErrorOnce(
+                    "ReflectionProbe", false, "SetTransform rejected: non-finite transform or zero previous scale.");
+                return false;
+            }
+#endif
             // retrieve previous scale and revert the scale on the inner/outer extents
-            float previousScale = m_transform.GetUniformScale();
             m_outerExtents /= previousScale;
             m_innerExtents /= previousScale;
 
@@ -233,20 +261,47 @@ namespace AZ
             m_outerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_outerExtents / 2.0f);
             m_innerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_innerExtents / 2.0f);
             m_updateSrg = true;
+            return true;
         }
 
-        void ReflectionProbe::SetOuterExtents(const AZ::Vector3& outerExtents)
+        bool ReflectionProbe::SetOuterExtents(const AZ::Vector3& outerExtents)
         {
+#if defined(CARBONATED)
+            if (!outerExtents.IsFinite() || !AZ::IsFiniteFloat(m_transform.GetUniformScale()))
+            {
+                AZ_WarningOnce("ReflectionProbe", false, "SetOuterExtents rejected: non-finite extents or scale.");
+                return false;
+            }
+#endif
             m_outerExtents = outerExtents * m_transform.GetUniformScale();
             m_outerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_outerExtents / 2.0f);
             m_updateSrg = true;
+            return true;
         }
 
-        void ReflectionProbe::SetInnerExtents(const AZ::Vector3& innerExtents)
+        bool ReflectionProbe::SetInnerExtents(const AZ::Vector3& innerExtents)
         {
+#if defined(CARBONATED)
+            if (!innerExtents.IsFinite() || !AZ::IsFiniteFloat(m_transform.GetUniformScale()))
+            {
+                AZ_WarningOnce("ReflectionProbe", false, "SetInnerExtents rejected: non-finite extents or scale.");
+                return false;
+            }
+#endif
             m_innerExtents = innerExtents * m_transform.GetUniformScale();
             m_innerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_innerExtents / 2.0f);
             m_updateSrg = true;
+            return true;
+        }
+
+        bool ReflectionProbe::HasFiniteBounds() const
+        {
+            return m_transform.GetTranslation().IsFinite()
+                && m_transform.GetRotation().IsFinite()
+                && AZ::IsFiniteFloat(m_transform.GetUniformScale())
+                && m_innerExtents.IsFinite()
+                && m_outerExtents.IsFinite()
+                && ProbeObbsAreBindable(m_innerObbWs, m_outerObbWs);
         }
 
         void ReflectionProbe::SetCubeMapImage(const Data::Instance<RPI::Image>& cubeMapImage, const AZStd::string& relativePath)
