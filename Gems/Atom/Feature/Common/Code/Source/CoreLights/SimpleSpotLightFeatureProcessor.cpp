@@ -264,7 +264,7 @@ namespace AZ
 #if defined(CARBONATED)
             if (!transform.GetTranslation().IsFinite())
             {
-                AZ_Warning("SimpleSpotLightFeatureProcessor", false, "SetTransform rejected: non-finite position.");
+                AZ_WarningOnce("SimpleSpotLightFeatureProcessor", false, "SetTransform rejected: non-finite position.");
                 return;
             }
 #endif
@@ -542,9 +542,6 @@ namespace AZ
             const AZ::Frustum viewFrustum = AZ::Frustum::CreateFromMatrixColumnMajor(view->GetWorldToClipMatrix());
             AZStd::vector<uint32_t> visibilityBuffer;
             visibilityBuffer.reserve(numVisibleLights);
-#if defined(CARBONATED)
-            bool warnedNonFiniteLight = false;
-#endif
             for (uint32_t i = 0; i < sortedLights.size() && visibilityBuffer.size() < numVisibleLights; ++i)
             {
                 uint32_t dataIndex = sortedLights[i];
@@ -553,15 +550,11 @@ namespace AZ
                 const float* pPosition = lightData.m_position.data();
                 if (!IsFiniteFloat3(pPosition))
                 {
-                    if (!warnedNonFiniteLight)
-                    {
-                        AZ_Warning(
-                            "SimpleSpotLightFeatureProcessor",
-                            false,
-                            "CullLights skipped non-finite light position at index %u.",
-                            dataIndex);
-                        warnedNonFiniteLight = true;
-                    }
+                    AZ_WarningOnce(
+                        "SimpleSpotLightFeatureProcessor",
+                        false,
+                        "CullLights skipped non-finite light position at index %u.",
+                        dataIndex);
                     // When the list was distance-sorted, every later entry is non-finite too.
                     if (sortedByDistance)
                     {

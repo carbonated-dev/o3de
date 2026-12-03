@@ -291,7 +291,7 @@ namespace AZ
                 if (!IsFiniteFloat3(data.m_position.data()) || !IsFiniteFloat3(data.m_halfSize.data()) ||
                     !IsFiniteFloat4(data.m_quaternion.data()))
                 {
-                    AZ_Warning(
+                    AZ_WarningOnce(
                         "DecalTextureArrayFeatureProcessor",
                         false,
                         "SetDecalData rejected: non-finite position, half-size, or orientation for handle %u.",
@@ -329,7 +329,7 @@ namespace AZ
 #if defined(CARBONATED)
                 if (!IsVectorValid(position))
                 {
-                    AZ_Warning("DecalTextureArrayFeatureProcessor", false, "SetDecalPosition rejected: non-finite position for handle %u.", handle.GetIndex());
+                    AZ_WarningOnce("DecalTextureArrayFeatureProcessor", false, "SetDecalPosition rejected: non-finite position for handle %u.", handle.GetIndex());
                     return;
                 }
 #endif
@@ -352,7 +352,7 @@ namespace AZ
                 AZStd::unique_lock<AZStd::shared_mutex> writeLock(m_decalDataMutex);
                 if (!orientation.IsFinite())
                 {
-                    AZ_Warning(
+                    AZ_WarningOnce(
                         "DecalTextureArrayFeatureProcessor",
                         false,
                         "SetDecalOrientation rejected: non-finite orientation for handle %u.",
@@ -412,7 +412,7 @@ namespace AZ
 #if defined(CARBONATED)
                 if (!IsVectorValid(halfSize))
                 {
-                    AZ_Warning(
+                    AZ_WarningOnce(
                         "DecalTextureArrayFeatureProcessor",
                         false,
                         "SetDecalHalfSize rejected: non-finite half-size for handle %u.",
@@ -503,7 +503,7 @@ namespace AZ
                 if (!IsVectorValid(world.GetTranslation()) || !IsVectorValid(nonUniformScale) ||
                     !AZ::IsFiniteFloat(world.GetUniformScale()) || !world.GetRotation().IsFinite())
                 {
-                    AZ_Error(
+                    AZ_ErrorOnce(
                         "DecalTextureArrayFeatureProcessor",
                         false,
                         "SetDecalTransform rejected: non-finite translation, scale, or orientation for handle %u.",
@@ -831,9 +831,6 @@ namespace AZ
             const AZ::Frustum viewFrustum = AZ::Frustum::CreateFromMatrixColumnMajor(view->GetWorldToClipMatrix());
             AZStd::vector<uint32_t> visibilityBuffer;
             visibilityBuffer.reserve(numVisibleDecals);
-#if defined(CARBONATED)
-            bool warnedNonFiniteDecal = false;
-#endif
             for (uint32_t i = 0; i < sortedDecals.size() && visibilityBuffer.size() < numVisibleDecals; ++i)
             {
                 uint32_t dataIndex = sortedDecals[i];
@@ -850,18 +847,15 @@ namespace AZ
                 const bool orientationFinite = IsFiniteFloat4(pOrientation);
                 if (!positionFinite || !halfSizeFinite || !orientationFinite)
                 {
-                    if (!warnedNonFiniteDecal)
-                    {
-                        AZ_Warning(
-                            "DecalTextureArrayFeatureProcessor",
-                            false,
-                            "CullDecals skipped non-finite decal %u (position %s, half-size %s, orientation %s).",
-                            dataIndex,
-                            positionFinite ? "finite" : "non-finite",
-                            halfSizeFinite ? "finite" : "non-finite",
-                            orientationFinite ? "finite" : "non-finite");
-                        warnedNonFiniteDecal = true;
-                    }
+                    AZ_WarningOnce(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "CullDecals skipped non-finite decal %u (position %s, half-size %s, orientation %s).",
+                        dataIndex,
+                        positionFinite ? "finite" : "non-finite",
+                        halfSizeFinite ? "finite" : "non-finite",
+                        orientationFinite ? "finite" : "non-finite");
+                    // Non-finite positions are a suffix of the distance sort.
                     if (!positionFinite)
                     {
                         break;
