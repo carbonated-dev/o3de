@@ -7,6 +7,7 @@
  */
 
 #include <Decals/DecalTextureArrayFeatureProcessor.h>
+#include <FiniteDistanceSort.h>
 #include <Atom/Feature/CoreLights/LightCommon.h>
 #include <Atom/Feature/Mesh/MeshCommon.h>
 #include <Atom/Feature/Mesh/MeshFeatureProcessor.h>
@@ -62,19 +63,6 @@ namespace AZ
 
                 return {};
             }
-
-#if defined(CARBONATED)
-            // Exponent-bit test. Safe under -ffast-math, unlike `x == x`.
-            bool IsFiniteFloat3(const float* pValues)
-            {
-                return AZ::IsFiniteFloat(pValues[0]) && AZ::IsFiniteFloat(pValues[1]) && AZ::IsFiniteFloat(pValues[2]);
-            }
-
-            bool IsFiniteFloat4(const float* pValues)
-            {
-                return IsFiniteFloat3(pValues) && AZ::IsFiniteFloat(pValues[3]);
-            }
-#endif
 
             static AZ::Data::Asset<AZ::RPI::MaterialAsset> QueueMaterialAssetLoad(const AZ::Data::AssetId material)
             {
@@ -288,8 +276,8 @@ namespace AZ
             if (handle.IsValid())
             {
 #if defined(CARBONATED)
-                if (!IsFiniteFloat3(data.m_position.data()) || !IsFiniteFloat3(data.m_halfSize.data()) ||
-                    !IsFiniteFloat4(data.m_quaternion.data()))
+                if (!IsStoredFloat3Finite(data.m_position.data()) || !IsStoredFloat3Finite(data.m_halfSize.data()) ||
+                    !IsStoredFloat4Finite(data.m_quaternion.data()))
                 {
                     AZ_WarningOnce(
                         "DecalTextureArrayFeatureProcessor",
@@ -500,13 +488,27 @@ namespace AZ
                 // We don't lock SetDecalTransform, the other SetDecal functions used will handle their own locks.
                 // Check the stored inputs before the half-size multiply. A test of that product can be
                 // compiled out under -ffast-math because the compiler treats the arithmetic as finite.
+                const float uniformScale = world.GetUniformScale();
                 if (!IsVectorValid(world.GetTranslation()) || !IsVectorValid(nonUniformScale) ||
-                    !AZ::IsFiniteFloat(world.GetUniformScale()) || !world.GetRotation().IsFinite())
+                    !AZ::IsFiniteFloat(uniformScale) || !world.GetRotation().IsFinite())
                 {
                     AZ_ErrorOnce(
                         "DecalTextureArrayFeatureProcessor",
                         false,
                         "SetDecalTransform rejected: non-finite translation, scale, or orientation for handle %u.",
+                        handle.GetIndex());
+                    return;
+                }
+                // Finite inputs can still overflow the half-size product to Inf. Reject that before
+                // any setter runs so position and orientation are not applied without the new size.
+                if (FloatProductOverflows(nonUniformScale.GetX(), uniformScale) ||
+                    FloatProductOverflows(nonUniformScale.GetY(), uniformScale) ||
+                    FloatProductOverflows(nonUniformScale.GetZ(), uniformScale))
+                {
+                    AZ_ErrorOnce(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "SetDecalTransform rejected: half-size would overflow for handle %u.",
                         handle.GetIndex());
                     return;
                 }
@@ -789,26 +791,10 @@ namespace AZ
                     sortedDecals.end(),
                     [&dataVector, &viewPos](uint32_t lhs, uint32_t rhs)
                     {
-                        // CARBONATED: Android passes -ffast-math, so Clang predefines __FAST_MATH__ and deletes
-                        // `d != d`. A NaN distance is not a strict weak order, and libc++ introsort then reads
-                        // past this index array. Test the stored components before any arithmetic. Non-finite
-                        // positions sort to the back; finite decals stay nearest-first.
-                        const float* pLhsPos = dataVector[lhs].m_position.data();
-                        const float* pRhsPos = dataVector[rhs].m_position.data();
-                        const bool lhsFinite = IsFiniteFloat3(pLhsPos);
-                        const bool rhsFinite = IsFiniteFloat3(pRhsPos);
-                        if (lhsFinite != rhsFinite)
-                        {
-                            return lhsFinite;
-                        }
-                        if (!lhsFinite)
-                        {
-                            return false;
-                        }
-
-                        float d1 = (AZ::Vector3::CreateFromFloat3(pLhsPos) - viewPos).GetLengthSq();
-                        float d2 = (AZ::Vector3::CreateFromFloat3(pRhsPos) - viewPos).GetLengthSq();
-                        return d1 < d2;
+                        // FinitePositionNearer tests stored components before any arithmetic.
+                        // -ffast-math deletes `d != d`, and a NaN distance is not a strict weak order.
+                        return FinitePositionNearer(
+                            dataVector[lhs].m_position.data(), dataVector[rhs].m_position.data(), viewPos);
                     });
             }
 #else
@@ -842,21 +828,19 @@ namespace AZ
                 const float* pPosition = decalData.m_position.data();
                 const float* pHalfSize = decalData.m_halfSize.data();
                 const float* pOrientation = decalData.m_quaternion.data();
-                const bool positionFinite = IsFiniteFloat3(pPosition);
-                const bool halfSizeFinite = IsFiniteFloat3(pHalfSize);
-                const bool orientationFinite = IsFiniteFloat4(pOrientation);
-                if (!positionFinite || !halfSizeFinite || !orientationFinite)
+                const DistanceCullAction cullAction = DecalDistanceCullAction(pPosition, pHalfSize, pOrientation);
+                if (cullAction != DistanceCullAction::Include)
                 {
                     AZ_WarningOnce(
                         "DecalTextureArrayFeatureProcessor",
                         false,
                         "CullDecals skipped non-finite decal %u (position %s, half-size %s, orientation %s).",
                         dataIndex,
-                        positionFinite ? "finite" : "non-finite",
-                        halfSizeFinite ? "finite" : "non-finite",
-                        orientationFinite ? "finite" : "non-finite");
-                    // Non-finite positions are a suffix of the distance sort.
-                    if (!positionFinite)
+                        IsStoredFloat3Finite(pPosition) ? "finite" : "non-finite",
+                        IsStoredFloat3Finite(pHalfSize) ? "finite" : "non-finite",
+                        IsStoredFloat4Finite(pOrientation) ? "finite" : "non-finite");
+                    // Stop: non-finite positions are a suffix. Skip: bad half-size or orientation.
+                    if (cullAction == DistanceCullAction::Stop)
                     {
                         break;
                     }

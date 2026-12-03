@@ -7,6 +7,7 @@
  */
 
 #include <CoreLights/SimplePointLightFeatureProcessor.h>
+#include <FiniteDistanceSort.h>
 #include <CoreLights/SpotLightUtils.h>
 
 #include <AzCore/Math/Vector3.h>
@@ -28,17 +29,6 @@ namespace AZ
 {
     namespace Render
     {
-#if defined(CARBONATED)
-        namespace
-        {
-            // Exponent-bit test. Safe under -ffast-math, unlike `x == x`.
-            bool IsFiniteFloat3(const float* pValues)
-            {
-                return AZ::IsFiniteFloat(pValues[0]) && AZ::IsFiniteFloat(pValues[1]) && AZ::IsFiniteFloat(pValues[2]);
-            }
-        }
-#endif
-
         void SimplePointLightFeatureProcessor::Reflect(ReflectContext* context)
         {
             if (auto * serializeContext = azrtti_cast<SerializeContext*>(context))
@@ -282,21 +272,8 @@ namespace AZ
 #if defined(CARBONATED)
                         // Same -ffast-math sort crash as DecalTextureArrayFeatureProcessor::CullDecals.
                         // Non-finite positions sort to the back; finite lights stay nearest-first.
-                        const float* pLhsPos = dataVector[lhs].m_position.data();
-                        const float* pRhsPos = dataVector[rhs].m_position.data();
-                        const bool lhsFinite = IsFiniteFloat3(pLhsPos);
-                        const bool rhsFinite = IsFiniteFloat3(pRhsPos);
-                        if (lhsFinite != rhsFinite)
-                        {
-                            return lhsFinite;
-                        }
-                        if (!lhsFinite)
-                        {
-                            return false;
-                        }
-                        float d1 = (AZ::Vector3::CreateFromFloat3(pLhsPos) - viewPos).GetLengthSq();
-                        float d2 = (AZ::Vector3::CreateFromFloat3(pRhsPos) - viewPos).GetLengthSq();
-                        return d1 < d2;
+                        return FinitePositionNearer(
+                            dataVector[lhs].m_position.data(), dataVector[rhs].m_position.data(), viewPos);
 #else
                         float d1 = (AZ::Vector3::CreateFromFloat3(dataVector[lhs].m_position.data()) - viewPos).GetLengthSq();
                         float d2 = (AZ::Vector3::CreateFromFloat3(dataVector[rhs].m_position.data()) - viewPos).GetLengthSq();
@@ -312,16 +289,16 @@ namespace AZ
             {
                 uint32_t dataIndex = sortedLights[i];
 #if defined(CARBONATED)
-                const float* pPosition = dataVector[dataIndex].m_position.data();
-                if (!IsFiniteFloat3(pPosition))
+                const DistanceCullAction cullAction =
+                    LightDistanceCullAction(dataVector[dataIndex].m_position.data(), sortedByDistance);
+                if (cullAction != DistanceCullAction::Include)
                 {
                     AZ_WarningOnce(
                         "SimplePointLightFeatureProcessor",
                         false,
                         "CullLights skipped non-finite light position at index %u.",
                         dataIndex);
-                    // When the list was distance-sorted, every later entry is non-finite too.
-                    if (sortedByDistance)
+                    if (cullAction == DistanceCullAction::Stop)
                     {
                         break;
                     }
