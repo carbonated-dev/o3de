@@ -24,6 +24,33 @@ namespace AZ
 {
     namespace Render
     {
+#if defined(CARBONATED)
+        namespace
+        {
+            // Descending inner-volume order. A NaN half-length makes the product NaN, and
+            // `size1 > size2` is then not a strict weak order. -ffast-math deletes `x != x`,
+            // so test the stored half-lengths with Vector3::IsFinite before multiplying.
+            // Finite probes keep largest-first. Non-finite probes sort last.
+            bool LargerFiniteProbeVolumeFirst(const Obb& lhs, const Obb& rhs)
+            {
+                const bool lhsFinite = lhs.GetHalfLengths().IsFinite();
+                const bool rhsFinite = rhs.GetHalfLengths().IsFinite();
+                if (lhsFinite != rhsFinite)
+                {
+                    return lhsFinite;
+                }
+                if (!lhsFinite)
+                {
+                    return false;
+                }
+
+                const float lhsSize = lhs.GetHalfLengthX() * lhs.GetHalfLengthZ() * lhs.GetHalfLengthY();
+                const float rhsSize = rhs.GetHalfLengthX() * rhs.GetHalfLengthZ() * rhs.GetHalfLengthY();
+                return lhsSize > rhsSize;
+            }
+        }
+#endif
+
         void ReflectionProbeFeatureProcessor::Reflect(ReflectContext* context)
         {
             if (auto* serializeContext = azrtti_cast<SerializeContext*>(context))
@@ -142,12 +169,16 @@ namespace AZ
                 // sort the probes by descending inner volume size, so the smallest volumes are rendered last
                 auto sortFn = [](ReflectionProbePtr const& probe1, ReflectionProbePtr const& probe2) -> bool
                 {
+#if defined(CARBONATED)
+                    return LargerFiniteProbeVolumeFirst(probe1->GetInnerObbWs(), probe2->GetInnerObbWs());
+#else
                     const Obb& obb1 = probe1->GetInnerObbWs();
                     const Obb& obb2 = probe2->GetInnerObbWs();
                     float size1 = obb1.GetHalfLengthX() * obb1.GetHalfLengthZ() * obb1.GetHalfLengthY();
                     float size2 = obb2.GetHalfLengthX() * obb2.GetHalfLengthZ() * obb2.GetHalfLengthY();
 
                     return (size1 > size2);
+#endif
                 };
 
                 AZStd::sort(m_reflectionProbes.begin(), m_reflectionProbes.end(), sortFn);
@@ -511,12 +542,17 @@ namespace AZ
             // sort the probes by descending inner volume size
             auto sortFn = [&](const ReflectionProbeHandle& handle1, const ReflectionProbeHandle& handle2) -> bool
             {
+#if defined(CARBONATED)
+                return LargerFiniteProbeVolumeFirst(
+                    m_reflectionProbeMap[handle1]->GetInnerObbWs(), m_reflectionProbeMap[handle2]->GetInnerObbWs());
+#else
                 const Obb& obb1 = m_reflectionProbeMap[handle1]->GetInnerObbWs();
                 const Obb& obb2 = m_reflectionProbeMap[handle2]->GetInnerObbWs();
                 float size1 = obb1.GetHalfLengthX() * obb1.GetHalfLengthZ() * obb1.GetHalfLengthY();
                 float size2 = obb2.GetHalfLengthX() * obb2.GetHalfLengthZ() * obb2.GetHalfLengthY();
 
                 return (size1 > size2);
+#endif
             };
 
             AZStd::sort(reflectionProbeHandles.begin(), reflectionProbeHandles.end(), sortFn);
