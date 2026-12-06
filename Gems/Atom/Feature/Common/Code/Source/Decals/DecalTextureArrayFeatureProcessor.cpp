@@ -24,6 +24,8 @@
 #include <AzCore/Math/Quaternion.h>
 #include <AzCore/Math/ShapeIntersection.h>
 #include <AzCore/std/containers/span.h>
+#include <cstring>
+#include <limits>
 #include <numeric>
 
 //! If modified, ensure that r_maxVisibleDecals is equal to or lower than ENABLE_DECALS_CAP which is the limit set by the shader on GPU.
@@ -39,6 +41,26 @@ namespace AZ
     {
         namespace
         {
+#if defined(CARBONATED)
+            //! Returns true if the float is neither NaN nor +/-Inf. Android builds use -ffast-math (no-nans, no-infs), which lets the
+            //! compiler fold away isnan/isfinite and "x != x" checks. Inspecting the exponent bits through an integer copy is not
+            //! affected by those assumptions: an all-ones exponent means the value is Inf or NaN.
+            static bool IsFiniteByBits(float value)
+            {
+                uint32_t bits = 0;
+                static_assert(sizeof(bits) == sizeof(value), "float must be 32 bits");
+                memcpy(&bits, &value, sizeof(bits));
+                return (bits & 0x7F800000u) != 0x7F800000u;
+            }
+
+            //! Sort key for decals: squared distance to the view, computed once per decal.
+            struct DecalSortEntry
+            {
+                float m_distanceSq;
+                uint32_t m_index;
+            };
+#endif
+
             static AZ::RHI::Size GetTextureSizeFromMaterialAsset(AZ::RPI::MaterialAsset* materialAsset)
             {
                 for (const auto& elem : materialAsset->GetPropertyValues())
@@ -732,35 +754,47 @@ namespace AZ
             // numVisibleDecals.
             {
                 AZ::Vector3 viewPos = view->GetViewToWorldMatrix().GetTranslation();
-                AZStd::sort(
-                    sortedDecals.begin(),
-                    sortedDecals.end(),
-                    [&dataVector, &viewPos](uint32_t lhs, uint32_t rhs)
+
+                // Compute the sort key once per decal instead of reading dataVector inside the comparator. A decal with an invalid
+                // (NaN/Inf) position gets a fixed key (the largest finite float), which pushes it to the back of the list. With keys
+                // that are always finite, "<" is a strict weak order, and the tie-break on the index makes the order total, so the
+                // sort can't run past the ends of the range.
+                AZStd::vector<DecalSortEntry> sortEntries;
+                sortEntries.reserve(dataVector.size());
+                bool invalidKeyFound = false;
+                for (size_t i = 0; i < dataVector.size(); ++i)
+                {
+                    float distanceSq =
+                        (AZ::Vector3::CreateFromFloat3(dataVector[i].m_position.data()) - viewPos).GetLengthSq();
+                    if (!IsFiniteByBits(distanceSq))
                     {
-                        // It's possible that d1 or d2 could be NaN if the decal position data is invalid. We need to handle this case to
-                        // avoid undefined behavior in sorting and potential crashes. In this implementation, we will treat NaN values as
-                        // greater than any valid number, which effectively pushes decals with invalid positions to the end of the sorted
-                        // list.
-                        float d1 = (AZ::Vector3::CreateFromFloat3(dataVector[lhs].m_position.data()) - viewPos).GetLengthSq();
-                        float d2 = (AZ::Vector3::CreateFromFloat3(dataVector[rhs].m_position.data()) - viewPos).GetLengthSq();
+                        distanceSq = std::numeric_limits<float>::max();
+                        invalidKeyFound = true;
+                    }
+                    sortEntries.push_back({ distanceSq, static_cast<uint32_t>(i) });
+                }
 
-                        // The check: NaN is not equal to itself. IEEE 754 floating point standard defines that any comparison with NaN
-                        // should return false, except for != which returns true. So this is a common way to check for NaN values.
-                        bool d1Invalid = (d1 != d1);
-                        bool d2Invalid = (d2 != d2);
+                AZ_WarningOnce(
+                    "DecalTextureArrayFeatureProcessor",
+                    !invalidKeyFound,
+                    "Decal with a non-finite position detected (NaN/Inf). It is sorted to the back of the visible decal list.");
 
-                        if (d1Invalid || d2Invalid)
+                AZStd::sort(
+                    sortEntries.begin(),
+                    sortEntries.end(),
+                    [](const DecalSortEntry& lhs, const DecalSortEntry& rhs)
+                    {
+                        if (lhs.m_distanceSq != rhs.m_distanceSq)
                         {
-                            // Log the error using standard O3DE logging
-                            AZ_Printf("DecalTextureArrayFeatureProcessor", "Decal Math Error: NaN detected! Indices: %u, %u", lhs, rhs);
-
-                            // Strict Weak Ordering requires a consistent result.
-                            // This pushes invalid entries to the back.
-                            return d1Invalid < d2Invalid;
+                            return lhs.m_distanceSq < rhs.m_distanceSq;
                         }
-
-                        return d1 < d2;
+                        return lhs.m_index < rhs.m_index;
                     });
+
+                for (size_t i = 0; i < sortEntries.size(); ++i)
+                {
+                    sortedDecals[i] = sortEntries[i].m_index;
+                }
             }
 #else
             // Only sort if we are going to limit the number of visible decals
@@ -785,6 +819,17 @@ namespace AZ
             for (uint32_t i = 0; i < sortedDecals.size() && visibilityBuffer.size() < numVisibleDecals; ++i)
             {
                 uint32_t dataIndex = sortedDecals[i];
+                if (dataIndex >= dataVector.size())
+                {
+                    // Should never happen. Skip the entry instead of reading past the end of the data vector.
+                    AZ_WarningOnce(
+                        "DecalTextureArrayFeatureProcessor",
+                        false,
+                        "CullDecals: decal index %u is out of range (decal count %zu). Skipping it.",
+                        dataIndex,
+                        dataVector.size());
+                    continue;
+                }
                 const auto& decalData = dataVector[dataIndex];
 
 #if defined(CARBONATED) && defined(CARBONATED_DECAL_VISTOGGLE)
