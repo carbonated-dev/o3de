@@ -8,8 +8,6 @@
 
 #include <ReflectionProbe/ReflectionProbeFeatureProcessor.h>
 #include <ReflectionProbe/ProbeVolumeSort.h>
-#include <ReflectionProbe/ProbeFiniteCheck.h>
-#include <AzCore/std/parallel/atomic.h>
 
 #include <AzCore/Serialization/SerializeContext.h>
 #include <Atom/RPI.Public/RPIUtils.h>
@@ -27,13 +25,6 @@ namespace AZ
 {
     namespace Render
     {
-#if defined(CARBONATED)
-        namespace
-        {
-            AZStd::atomic<uint64_t> s_findProbesSkipOccurrences{ 0 };
-        }
-#endif
-
         void ReflectionProbeFeatureProcessor::Reflect(ReflectContext* context)
         {
             if (auto* serializeContext = azrtti_cast<SerializeContext*>(context))
@@ -153,8 +144,13 @@ namespace AZ
                 auto sortFn = [](ReflectionProbePtr const& probe1, ReflectionProbePtr const& probe2) -> bool
                 {
 #if defined(CARBONATED)
-                    return LargerFiniteProbeVolumeFirst(
-                        probe1->GetInnerObbWs(), probe1->GetOuterObbWs(), probe2->GetInnerObbWs(), probe2->GetOuterObbWs());
+                    return LargerFiniteProbeVolumeFirstWithTieBreak(
+                        probe1->GetInnerObbWs(),
+                        probe1->GetOuterObbWs(),
+                        probe1->GetUuid(),
+                        probe2->GetInnerObbWs(),
+                        probe2->GetOuterObbWs(),
+                        probe2->GetUuid());
 #else
                     const Obb& obb1 = probe1->GetInnerObbWs();
                     const Obb& obb2 = probe2->GetInnerObbWs();
@@ -207,10 +203,11 @@ namespace AZ
             ReflectionProbePtr reflectionProbe = AZStd::make_shared<ReflectionProbe>();
             reflectionProbe->Init(GetParentScene(), &m_reflectionRenderData);
 #if defined(CARBONATED)
-            if (!reflectionProbe->SetTransform(transform))
-            {
-                return ReflectionProbeHandle::CreateNull();
-            }
+            // A rejected transform (non-finite, out of range, scale <= 1e-4) is logged by SetTransform. The probe is still kept, with
+            // the default transform and zero extents, and its UUID is returned: the callers (ReflectionProbeComponentController) don't
+            // handle a null handle, and ValidateHandle's asserts compile out in Release, which would turn every later call into a
+            // silent no-op. Simulate and FindReflectionProbes skip the probe until a valid SetTransform recovers it.
+            reflectionProbe->SetTransform(transform);
 #else
             reflectionProbe->SetTransform(transform);
 #endif
@@ -543,18 +540,10 @@ namespace AZ
 #if defined(CARBONATED)
                                     // A non-finite inner volume sorts last, and mesh binding uses
                                     // handles.back() as the most influential probe. Do not return it.
-                                    if (!ProbeObbsAreBindable(reflectionProbe->GetInnerObbWs(), reflectionProbe->GetOuterObbWs()) ||
-                                        !reflectionProbe->HasFiniteBounds())
+                                    // HasFiniteBounds covers the transform, the extents and both OBBs.
+                                    if (!reflectionProbe->HasFiniteBounds())
                                     {
-                                        const uint64_t occurrence = ++s_findProbesSkipOccurrences;
-                                        if (ProbeFinite::ShouldLogOccurrence(occurrence))
-                                        {
-                                            AZ_Printf(
-                                                "ReflectionProbeFeatureProcessor",
-                                                "FindReflectionProbes skipped a reflection probe with a non-finite or out-of-range "
-                                                "transform, extents or bounds (occurrence %llu, logging the first and every 600th).",
-                                                static_cast<unsigned long long>(occurrence));
-                                        }
+                                        reflectionProbe->LogSkipped("FindReflectionProbes");
                                         continue;
                                     }
 #endif
@@ -573,11 +562,13 @@ namespace AZ
             auto sortFn = [&](const ReflectionProbeHandle& handle1, const ReflectionProbeHandle& handle2) -> bool
             {
 #if defined(CARBONATED)
-                return LargerFiniteProbeVolumeFirst(
+                return LargerFiniteProbeVolumeFirstWithTieBreak(
                     m_reflectionProbeMap[handle1]->GetInnerObbWs(),
                     m_reflectionProbeMap[handle1]->GetOuterObbWs(),
+                    handle1,
                     m_reflectionProbeMap[handle2]->GetInnerObbWs(),
-                    m_reflectionProbeMap[handle2]->GetOuterObbWs());
+                    m_reflectionProbeMap[handle2]->GetOuterObbWs(),
+                    handle2);
 #else
                 const Obb& obb1 = m_reflectionProbeMap[handle1]->GetInnerObbWs();
                 const Obb& obb2 = m_reflectionProbeMap[handle2]->GetInnerObbWs();

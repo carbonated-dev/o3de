@@ -25,7 +25,6 @@
 #include <AzCore/Math/Quaternion.h>
 #include <AzCore/Math/Transform.h>
 #include <AzCore/Math/Vector3.h>
-#include <AzCore/Debug/Trace.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -99,11 +98,214 @@ namespace AZ
                 return IsVector3Finite(transform.GetTranslation()) && IsQuaternionFinite(transform.GetRotation()) && IsFloatFinite(scale);
             }
 
-            //! Rate-limited log that also exists in Release (AZ_Warning/AZ_Error compile out there): the first occurrence, then every
-            //! 600th. The caller owns the counter. Returns true when it logged.
+            //! Rate-limited log decision (first occurrence, then every 600th). The caller owns the counter; the probe keeps one per
+            //! probe and log kind, so one noisy probe can't use up the budget of the others.
             inline bool ShouldLogOccurrence(uint64_t occurrence)
             {
                 return occurrence == 1 || (occurrence % 600u) == 0;
+            }
+
+            //! A probe scale at or below this is rejected: zero, a denormal, a tiny scale and a negative one. Dividing or multiplying
+            //! the extents by such a scale gives 0 or Inf.
+            constexpr float MinProbeScale = 1e-4f;
+
+            //! Which part of a probe failed a check. None means everything passed.
+            enum class Problem : uint8_t
+            {
+                None,
+                NoValidTransform, // no SetTransform has succeeded yet
+                Translation,
+                Rotation,
+                Scale,
+                ScaleTooSmall,
+                InnerExtents,
+                OuterExtents,
+                InnerObb,
+                OuterObb,
+            };
+
+            inline const char* GetProblemName(Problem problem)
+            {
+                switch (problem)
+                {
+                case Problem::None:
+                    return "none";
+                case Problem::NoValidTransform:
+                    return "transform (no valid SetTransform yet)";
+                case Problem::Translation:
+                    return "translation";
+                case Problem::Rotation:
+                    return "rotation";
+                case Problem::Scale:
+                    return "scale";
+                case Problem::ScaleTooSmall:
+                    return "scale (<= 1e-4)";
+                case Problem::InnerExtents:
+                    return "inner extents";
+                case Problem::OuterExtents:
+                    return "outer extents";
+                case Problem::InnerObb:
+                    return "inner obb";
+                case Problem::OuterObb:
+                    return "outer obb";
+                }
+                return "unknown";
+            }
+
+            //! The failing part, the index of the first bad float inside it and that float's raw bits (for the log).
+            struct Diagnosis
+            {
+                Problem m_problem = Problem::None;
+                uint32_t m_index = 0;
+                uint32_t m_bits = 0;
+
+                bool IsOk() const
+                {
+                    return m_problem == Problem::None;
+                }
+            };
+
+            //! Fills the diagnosis for the first bad float in a stored array. Returns true if one was found.
+            inline bool DiagnoseFloats(const float* pValues, size_t count, Problem problem, Diagnosis& outDiagnosis)
+            {
+                for (size_t i = 0; i < count; ++i)
+                {
+                    const uint32_t bits = LoadFloatBitsOpaque(pValues + i);
+                    if (((bits >> 23) & 0xFFu) >= RejectBiasedExponentFrom)
+                    {
+                        outDiagnosis.m_problem = problem;
+                        outDiagnosis.m_index = static_cast<uint32_t>(i);
+                        outDiagnosis.m_bits = bits;
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            inline bool DiagnoseVector3(const Vector3& vector, Problem problem, Diagnosis& outDiagnosis)
+            {
+                float values[3] = { 0.0f, 0.0f, 0.0f };
+                vector.StoreToFloat3(values);
+                return DiagnoseFloats(values, 3, problem, outDiagnosis);
+            }
+
+            inline bool DiagnoseQuaternion(const Quaternion& quaternion, Problem problem, Diagnosis& outDiagnosis)
+            {
+                float values[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                quaternion.StoreToFloat4(values);
+                return DiagnoseFloats(values, 4, problem, outDiagnosis);
+            }
+
+            inline bool DiagnoseObb(const Obb& obb, Problem problem, Diagnosis& outDiagnosis)
+            {
+                return DiagnoseVector3(obb.GetPosition(), problem, outDiagnosis) ||
+                    DiagnoseQuaternion(obb.GetRotation(), problem, outDiagnosis) ||
+                    DiagnoseVector3(obb.GetHalfLengths(), problem, outDiagnosis);
+            }
+
+            //! Translation, rotation and scale: finite, in range, and a scale above MinProbeScale.
+            inline Diagnosis DiagnoseTransform(const Transform& transform)
+            {
+                Diagnosis diagnosis;
+                if (DiagnoseVector3(transform.GetTranslation(), Problem::Translation, diagnosis) ||
+                    DiagnoseQuaternion(transform.GetRotation(), Problem::Rotation, diagnosis))
+                {
+                    return diagnosis;
+                }
+                const float scale = transform.GetUniformScale();
+                if (DiagnoseFloats(&scale, 1, Problem::Scale, diagnosis))
+                {
+                    return diagnosis;
+                }
+                if (scale <= MinProbeScale)
+                {
+                    diagnosis.m_problem = Problem::ScaleTooSmall;
+                    diagnosis.m_bits = LoadFloatBitsOpaque(&scale);
+                    return diagnosis;
+                }
+                return diagnosis;
+            }
+
+            //! base * scale into outScaled, validated before anything is committed: the base must be finite, and so must the result
+            //! (a finite base times a large scale can reach 2^40 or more). outScaled is only meaningful when the result is OK.
+            inline Diagnosis ScaleExtents(const Vector3& base, float scale, Problem problem, Vector3& outScaled)
+            {
+                Diagnosis diagnosis;
+                if (DiagnoseVector3(base, problem, diagnosis))
+                {
+                    return diagnosis;
+                }
+                const Vector3 scaled = base * scale;
+                if (DiagnoseVector3(scaled, problem, diagnosis))
+                {
+                    return diagnosis;
+                }
+                outScaled = scaled;
+                return diagnosis;
+            }
+
+            //! Everything SetTransform commits, computed and validated first: the transform, and the outer and inner extents rescaled
+            //! from their unscaled bases. Nothing is written to the probe unless the result is OK, so a rejected write leaves the
+            //! probe exactly as it was. The bases are stored unscaled, so a probe that was left with a bad stored extent still
+            //! recovers with the next valid transform.
+            inline Diagnosis ComputeTransformWrite(
+                const Transform& transform,
+                const Vector3& outerBase,
+                const Vector3& innerBase,
+                Vector3& outScaledOuter,
+                Vector3& outScaledInner)
+            {
+                Diagnosis diagnosis = DiagnoseTransform(transform);
+                if (!diagnosis.IsOk())
+                {
+                    return diagnosis;
+                }
+                const float scale = transform.GetUniformScale();
+                Vector3 newOuter = Vector3::CreateZero();
+                Vector3 newInner = Vector3::CreateZero();
+                diagnosis = ScaleExtents(outerBase, scale, Problem::OuterExtents, newOuter);
+                if (!diagnosis.IsOk())
+                {
+                    return diagnosis;
+                }
+                diagnosis = ScaleExtents(innerBase, scale, Problem::InnerExtents, newInner);
+                if (!diagnosis.IsOk())
+                {
+                    return diagnosis;
+                }
+                outScaledOuter = newOuter;
+                outScaledInner = newInner;
+                return diagnosis;
+            }
+
+            //! Whether a probe can be simulated and bound, and if not, which part is bad.
+            inline Diagnosis DiagnoseProbeBounds(
+                bool hasValidTransform,
+                const Transform& transform,
+                const Vector3& innerExtents,
+                const Vector3& outerExtents,
+                const Obb& innerObb,
+                const Obb& outerObb)
+            {
+                Diagnosis diagnosis;
+                if (!hasValidTransform)
+                {
+                    diagnosis.m_problem = Problem::NoValidTransform;
+                    return diagnosis;
+                }
+                diagnosis = DiagnoseTransform(transform);
+                if (!diagnosis.IsOk())
+                {
+                    return diagnosis;
+                }
+                diagnosis = Diagnosis();
+                if (DiagnoseVector3(innerExtents, Problem::InnerExtents, diagnosis) ||
+                    DiagnoseVector3(outerExtents, Problem::OuterExtents, diagnosis) ||
+                    DiagnoseObb(innerObb, Problem::InnerObb, diagnosis) || DiagnoseObb(outerObb, Problem::OuterObb, diagnosis))
+                {
+                    return diagnosis;
+                }
+                return diagnosis;
             }
         } // namespace ProbeFinite
     } // namespace Render

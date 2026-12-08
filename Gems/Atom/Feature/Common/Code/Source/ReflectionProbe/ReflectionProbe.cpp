@@ -123,26 +123,40 @@ namespace AZ
         }
 
 #if defined(CARBONATED)
-        namespace
+        // AZ_Warning/AZ_Error compile out in Release, so a rejected write or a skipped probe would be silent there. AZ_Printf stays.
+        // Logs the first occurrence per probe and kind, then every 600th, with the probe UUID, the failing part and the raw bits of
+        // the first bad float.
+        void ReflectionProbe::LogProblem(LogKind kind, const char* functionName, const char* message, const ProbeFinite::Diagnosis& diagnosis) const
         {
-            AZStd::atomic<uint64_t> s_simulateSkipOccurrences{ 0 };
-            AZStd::atomic<uint64_t> s_rejectedWriteOccurrences{ 0 };
-
-            // AZ_Warning/AZ_Error compile out in Release, so a rejected write would be silent there. AZ_Printf stays.
-            void LogRejectedWrite(const char* functionName, const char* detail)
+            const uint64_t occurrence = ++m_logOccurrences[kind];
+            if (!ProbeFinite::ShouldLogOccurrence(occurrence))
             {
-                const uint64_t occurrence = ++s_rejectedWriteOccurrences;
-                if (ProbeFinite::ShouldLogOccurrence(occurrence))
-                {
-                    AZ_Printf(
-                        "ReflectionProbe",
-                        "%s rejected: %s; kept the previous value (occurrence %llu, logging the first and every 600th).",
-                        functionName,
-                        detail,
-                        static_cast<unsigned long long>(occurrence));
-                }
+                return;
             }
-        } // namespace
+            AZ_Printf(
+                "ReflectionProbe",
+                "%s: probe %s %s. Failing part: %s, float index %u, raw bits 0x%08x (occurrence %llu of this log for this probe, logging "
+                "the first and every 600th).",
+                functionName,
+                m_uuid.ToFixedString().c_str(),
+                message,
+                ProbeFinite::GetProblemName(diagnosis.m_problem),
+                diagnosis.m_index,
+                diagnosis.m_bits,
+                static_cast<unsigned long long>(occurrence));
+        }
+
+        void ReflectionProbe::LogSkipped(const char* callerName) const
+        {
+            const ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseProbeBounds(
+                m_hasValidTransform, m_transform, m_innerExtents, m_outerExtents, m_innerObbWs, m_outerObbWs);
+            const LogKind kind = (callerName != nullptr && callerName[0] == 'S') ? LogKindSimulateSkip : LogKindFindSkip;
+            LogProblem(
+                kind,
+                callerName != nullptr ? callerName : "ReflectionProbe",
+                "is skipped (not simulated, not returned for mesh binding) until its transform, extents and bounds are valid",
+                diagnosis);
+        }
 #endif
 
         void ReflectionProbe::Simulate(uint32_t probeIndex)
@@ -150,15 +164,7 @@ namespace AZ
 #if defined(CARBONATED)
             if (!HasFiniteBounds())
             {
-                const uint64_t occurrence = ++s_simulateSkipOccurrences;
-                if (ProbeFinite::ShouldLogOccurrence(occurrence))
-                {
-                    AZ_Printf(
-                        "ReflectionProbe",
-                        "Simulate skipped a reflection probe with a non-finite or out-of-range transform, extents or bounds "
-                        "(occurrence %llu, logging the first and every 600th).",
-                        static_cast<unsigned long long>(occurrence));
-                }
+                LogSkipped("Simulate");
                 // RemoveEntry is a no-op when the probe was never registered.
                 m_scene->GetCullingScene()->UnregisterCullable(m_cullable);
                 return;
@@ -263,17 +269,41 @@ namespace AZ
 
         bool ReflectionProbe::SetTransform(const AZ::Transform& transform)
         {
-            // Check before dividing the stored extents by the previous scale. A NaN or 0
-            // scale poisons those extents even if the new transform is rejected afterwards.
-            const float previousScale = m_transform.GetUniformScale();
 #if defined(CARBONATED)
-            if (!ProbeFinite::IsTransformFinite(transform) || !ProbeFinite::IsFloatFinite(previousScale) || previousScale == 0.0f)
+            // Validate everything and compute the new scaled extents into locals first. Nothing is written unless all of it is OK, so
+            // a rejected write leaves the probe as it was. The extents are rescaled from their unscaled bases (no division by the
+            // previous scale), and a new scale <= 1e-4 (zero, denormal, negative) is rejected, so no stored value can become 0 or Inf.
+            Vector3 newOuterExtents = Vector3::CreateZero();
+            Vector3 newInnerExtents = Vector3::CreateZero();
+            const ProbeFinite::Diagnosis diagnosis = ProbeFinite::ComputeTransformWrite(
+                transform, m_outerExtentsBase, m_innerExtentsBase, newOuterExtents, newInnerExtents);
+            if (!diagnosis.IsOk())
             {
-                LogRejectedWrite("SetTransform", "non-finite or out-of-range transform, or zero previous scale");
+                LogProblem(
+                    LogKindRejectedWrite,
+                    "SetTransform",
+                    m_hasValidTransform
+                        ? "rejected the new transform and kept the previous one"
+                        : "rejected its first transform; the probe is kept with the default transform and zero extents, and skipped until a "
+                          "valid transform is set",
+                    diagnosis);
                 return false;
             }
-#endif
+
+            // store new transform
+            m_transform = transform;
+            m_hasValidTransform = true;
+
+            // avoid scaling the visualization sphere
+            AZ::Transform visualizationTransform = m_transform;
+            visualizationTransform.ExtractUniformScale();
+            m_meshFeatureProcessor->SetTransform(m_visualizationMeshHandle, visualizationTransform);
+
+            m_outerExtents = newOuterExtents;
+            m_innerExtents = newInnerExtents;
+#else
             // retrieve previous scale and revert the scale on the inner/outer extents
+            const float previousScale = m_transform.GetUniformScale();
             m_outerExtents /= previousScale;
             m_innerExtents /= previousScale;
 
@@ -288,6 +318,7 @@ namespace AZ
             // update the inner/outer extents with the new scale
             m_outerExtents *= m_transform.GetUniformScale();
             m_innerExtents *= m_transform.GetUniformScale();
+#endif
 
             m_outerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_outerExtents / 2.0f);
             m_innerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_innerExtents / 2.0f);
@@ -298,13 +329,24 @@ namespace AZ
         bool ReflectionProbe::SetOuterExtents(const AZ::Vector3& outerExtents)
         {
 #if defined(CARBONATED)
-            if (!ProbeFinite::IsVector3Finite(outerExtents) || !ProbeFinite::IsTransformFinite(m_transform))
+            // Validate the input and the scaled result before committing either.
+            Vector3 newOuterExtents = Vector3::CreateZero();
+            const float scale = m_transform.GetUniformScale();
+            ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseTransform(m_transform);
+            if (diagnosis.IsOk())
             {
-                LogRejectedWrite("SetOuterExtents", "non-finite or out-of-range extents or probe transform");
+                diagnosis = ProbeFinite::ScaleExtents(outerExtents, scale, ProbeFinite::Problem::OuterExtents, newOuterExtents);
+            }
+            if (!diagnosis.IsOk())
+            {
+                LogProblem(LogKindRejectedWrite, "SetOuterExtents", "rejected the new extents and kept the previous ones", diagnosis);
                 return false;
             }
-#endif
+            m_outerExtentsBase = outerExtents;
+            m_outerExtents = newOuterExtents;
+#else
             m_outerExtents = outerExtents * m_transform.GetUniformScale();
+#endif
             m_outerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_outerExtents / 2.0f);
             m_updateSrg = true;
             return true;
@@ -313,13 +355,23 @@ namespace AZ
         bool ReflectionProbe::SetInnerExtents(const AZ::Vector3& innerExtents)
         {
 #if defined(CARBONATED)
-            if (!ProbeFinite::IsVector3Finite(innerExtents) || !ProbeFinite::IsTransformFinite(m_transform))
+            Vector3 newInnerExtents = Vector3::CreateZero();
+            const float scale = m_transform.GetUniformScale();
+            ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseTransform(m_transform);
+            if (diagnosis.IsOk())
             {
-                LogRejectedWrite("SetInnerExtents", "non-finite or out-of-range extents or probe transform");
+                diagnosis = ProbeFinite::ScaleExtents(innerExtents, scale, ProbeFinite::Problem::InnerExtents, newInnerExtents);
+            }
+            if (!diagnosis.IsOk())
+            {
+                LogProblem(LogKindRejectedWrite, "SetInnerExtents", "rejected the new extents and kept the previous ones", diagnosis);
                 return false;
             }
-#endif
+            m_innerExtentsBase = innerExtents;
+            m_innerExtents = newInnerExtents;
+#else
             m_innerExtents = innerExtents * m_transform.GetUniformScale();
+#endif
             m_innerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_innerExtents / 2.0f);
             m_updateSrg = true;
             return true;
@@ -327,10 +379,12 @@ namespace AZ
 
         bool ReflectionProbe::HasFiniteBounds() const
         {
-            return ProbeFinite::IsTransformFinite(m_transform)
-                && ProbeFinite::IsVector3Finite(m_innerExtents)
-                && ProbeFinite::IsVector3Finite(m_outerExtents)
-                && ProbeObbsAreBindable(m_innerObbWs, m_outerObbWs);
+#if defined(CARBONATED)
+            return ProbeFinite::DiagnoseProbeBounds(m_hasValidTransform, m_transform, m_innerExtents, m_outerExtents, m_innerObbWs, m_outerObbWs)
+                .IsOk();
+#else
+            return true;
+#endif
         }
 
         void ReflectionProbe::SetCubeMapImage(const Data::Instance<RPI::Image>& cubeMapImage, const AZStd::string& relativePath)

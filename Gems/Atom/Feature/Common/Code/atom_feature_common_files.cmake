@@ -298,6 +298,7 @@ set(FILES
     Source/ReflectionProbe/ReflectionProbe.h
     Source/ReflectionProbe/ReflectionProbe.cpp
     Source/ReflectionProbe/ProbeFiniteCheck.h
+    Source/ReflectionProbe/ProbeVolumeSort.h
     Source/SpecularReflections/SpecularReflectionsFeatureProcessor.h
     Source/SpecularReflections/SpecularReflectionsFeatureProcessor.cpp
     Source/ReflectionScreenSpace/ReflectionScreenSpacePass.cpp

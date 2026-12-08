@@ -44,5 +44,23 @@ namespace AZ
             const float rhsSize = rhsInner.GetHalfLengthX() * rhsInner.GetHalfLengthZ() * rhsInner.GetHalfLengthY();
             return lhsSize > rhsSize;
         }
+
+        // Same order, with ties broken by a stable per-probe key (the probe UUID). AZStd::sort is unstable, so without a key two
+        // probes with the same inner volume (or two non-bindable probes) could swap places from frame to frame, which changes which
+        // probe is handles.back() and the draw sort key. With the key the order is total and deterministic. TKey needs operator<.
+        template<typename TKey>
+        inline bool LargerFiniteProbeVolumeFirstWithTieBreak(
+            const Obb& lhsInner, const Obb& lhsOuter, const TKey& lhsKey, const Obb& rhsInner, const Obb& rhsOuter, const TKey& rhsKey)
+        {
+            if (LargerFiniteProbeVolumeFirst(lhsInner, lhsOuter, rhsInner, rhsOuter))
+            {
+                return true;
+            }
+            if (LargerFiniteProbeVolumeFirst(rhsInner, rhsOuter, lhsInner, lhsOuter))
+            {
+                return false;
+            }
+            return lhsKey < rhsKey;
+        }
     } // namespace Render
 } // namespace AZ

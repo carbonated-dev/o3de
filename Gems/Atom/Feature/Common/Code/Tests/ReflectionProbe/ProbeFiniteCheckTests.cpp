@@ -9,6 +9,20 @@
 // CARBONATED: tests for ReflectionProbe/ProbeFiniteCheck.h, using the real AzCore Vector3 / Quaternion / Obb / Transform types.
 // Plain TEST (no engine fixture), so the file also builds standalone with gtest: clang -O2 -ffast-math -fsanitize=address matches the
 // Android math flags. Bad values are built from bit patterns, because a NaN/Inf literal is undefined under -ffast-math.
+//
+// What these tests can and can't catch:
+//  - They catch a helper that tests a float *value* (isnan/isfinite, x != x, AzCore's azisfinite on a by-value or computed float):
+//    under -ffast-math that folds to "always finite" and the NaN/Inf/huge cases fail. A mutant like that fails here.
+//  - The inputs are not constants the compiler can see through: RandomBitPatternsMatchIntegerReference classifies 200000 bit
+//    patterns from a runtime-seeded generator behind a noinline function, and ComputedOverflowIsRejected builds Inf at run time by
+//    overflowing a product of volatile values. A helper that only works on constant-folded inputs fails there.
+//  - They can NOT tell the barrier version from a mutant that loads the float from memory and then type-puns it (union or memcpy)
+//    without the asm barrier, because on x86-64 and aarch64 clang 19 keeps that load-and-integer-compare form correct. That form
+//    is fragile rather than wrong, so it needs an assembly check, not a unit test: compile ProbeFiniteCheck.h with
+//    -O2 -ffast-math -S and confirm the exponent compare (and 0x7f800000 / cmp 0x53000000) and the empty asm markers are present.
+//    The PR comment records that check for x86-64 and aarch64-linux-android24.
+//  - ReflectionProbe itself needs the Atom/RPI tree, so the SetTransform/extents commit logic is tested through the pure
+//    helpers it calls (ComputeTransformWrite, ScaleExtents, DiagnoseProbeBounds) and a small model of its state.
 
 #include <AzCore/Math/Obb.h>
 #include <AzCore/Math/Quaternion.h>
@@ -20,6 +34,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <random>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -199,6 +214,305 @@ namespace UnitTest
                 previousVolume = volume;
                 first = false;
             }
+        }
+
+        // ---- values the compiler can't see -------------------------------------------------------------------------------------
+
+        bool ReferenceFiniteBits(uint32_t bits)
+        {
+            return ((bits >> 23) & 0xFFu) < ProbeFinite::RejectBiasedExponentFrom;
+        }
+
+        __attribute__((noinline)) uint32_t NextOpaqueBits(std::mt19937& rng)
+        {
+            return static_cast<uint32_t>(rng());
+        }
+
+        TEST(ProbeFiniteCheckTests, RandomBitPatternsMatchIntegerReference)
+        {
+            std::mt19937 rng(0x591u);
+            for (int i = 0; i < 200000; ++i)
+            {
+                const uint32_t bits = NextOpaqueBits(rng);
+                const float value = FloatFromBits(bits);
+                ASSERT_EQ(ProbeFinite::IsFloatFinite(value), ReferenceFiniteBits(bits)) << std::hex << bits;
+                const Vector3 vector = Vector3::CreateFromFloat3(AZStd::array<float, 3>{ { 1.0f, value, 2.0f } }.data());
+                ASSERT_EQ(ProbeFinite::IsVector3Finite(vector), ReferenceFiniteBits(bits)) << std::hex << bits;
+            }
+        }
+
+        TEST(ProbeFiniteCheckTests, ComputedOverflowIsRejected)
+        {
+            // Overflows to Inf at run time (undefined under -ffast-math, but it is what the hardware does), so the compiler can't
+            // have folded the result. The stored result must be rejected whatever the optimizer assumed about the product.
+            volatile float huge = FloatFromBits(0x7E800000u); // 2^126
+            volatile float factor = 8.0f;
+            float product = huge * factor;
+            float stored[3] = { product, 1.0f, 1.0f };
+            EXPECT_FALSE(ProbeFinite::AreStoredFloatsFinite(stored, 3));
+            volatile float zero = 0.0f;
+            float nanValue = zero * product;
+            float storedNan[3] = { 1.0f, nanValue, 1.0f };
+            EXPECT_FALSE(ProbeFinite::AreStoredFloatsFinite(storedNan, 3));
+        }
+
+        // ---- scale, extents, commit and recovery -------------------------------------------------------------------------------
+
+        Transform TransformWithScale(float scale)
+        {
+            Transform transform = Transform::CreateIdentity();
+            transform.SetUniformScale(scale);
+            return transform;
+        }
+
+        // A small model of ReflectionProbe's committed state, driven only through the pure helpers the probe calls. Same commit
+        // rule as ReflectionProbe::SetTransform / SetInnerExtents / SetOuterExtents: validate into locals, then write everything.
+        struct ProbeModel
+        {
+            Transform m_transform = Transform::CreateIdentity();
+            Vector3 m_outerBase = Vector3::CreateZero();
+            Vector3 m_innerBase = Vector3::CreateZero();
+            Vector3 m_outer = Vector3::CreateZero();
+            Vector3 m_inner = Vector3::CreateZero();
+            bool m_hasValidTransform = false;
+
+            bool SetTransform(const Transform& transform)
+            {
+                Vector3 newOuter = Vector3::CreateZero();
+                Vector3 newInner = Vector3::CreateZero();
+                const ProbeFinite::Diagnosis diagnosis =
+                    ProbeFinite::ComputeTransformWrite(transform, m_outerBase, m_innerBase, newOuter, newInner);
+                if (!diagnosis.IsOk())
+                {
+                    return false;
+                }
+                m_transform = transform;
+                m_hasValidTransform = true;
+                m_outer = newOuter;
+                m_inner = newInner;
+                return true;
+            }
+
+            bool SetOuter(const Vector3& extents)
+            {
+                Vector3 scaled = Vector3::CreateZero();
+                ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseTransform(m_transform);
+                if (diagnosis.IsOk())
+                {
+                    diagnosis = ProbeFinite::ScaleExtents(extents, m_transform.GetUniformScale(), ProbeFinite::Problem::OuterExtents, scaled);
+                }
+                if (!diagnosis.IsOk())
+                {
+                    return false;
+                }
+                m_outerBase = extents;
+                m_outer = scaled;
+                return true;
+            }
+
+            bool SetInner(const Vector3& extents)
+            {
+                Vector3 scaled = Vector3::CreateZero();
+                ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseTransform(m_transform);
+                if (diagnosis.IsOk())
+                {
+                    diagnosis = ProbeFinite::ScaleExtents(extents, m_transform.GetUniformScale(), ProbeFinite::Problem::InnerExtents, scaled);
+                }
+                if (!diagnosis.IsOk())
+                {
+                    return false;
+                }
+                m_innerBase = extents;
+                m_inner = scaled;
+                return true;
+            }
+        };
+
+        TEST(ProbeFiniteCheckTests, ZeroDenormalTinyAndNegativeScaleAreRejected)
+        {
+            const uint32_t badScaleBits[] = {
+                0x00000000u, // 0
+                0x80000000u, // -0
+                0x00000001u, // smallest denormal
+                0x007FFFFFu, // largest denormal
+                0x00800000u, // smallest normal, 1.2e-38
+                0x38D1B717u, // 1e-4f exactly: rejected (<= 1e-4)
+                0x3F800000u | 0x80000000u, // -1
+                0x7FC00000u, // NaN
+                0x7F800000u, // Inf
+            };
+            for (uint32_t bits : badScaleBits)
+            {
+                Vector3 outer = Vector3(7, 7, 7);
+                Vector3 inner = Vector3(8, 8, 8);
+                const ProbeFinite::Diagnosis diagnosis = ProbeFinite::ComputeTransformWrite(
+                    TransformWithScale(FloatFromBits(bits)), Vector3(1, 2, 3), Vector3(1, 1, 1), outer, inner);
+                EXPECT_FALSE(diagnosis.IsOk()) << std::hex << bits;
+                EXPECT_TRUE(diagnosis.m_problem == ProbeFinite::Problem::Scale || diagnosis.m_problem == ProbeFinite::Problem::ScaleTooSmall)
+                    << std::hex << bits;
+                EXPECT_EQ(diagnosis.m_bits, bits);
+                // Nothing was written to the outputs.
+                EXPECT_TRUE(outer.IsClose(Vector3(7, 7, 7)));
+                EXPECT_TRUE(inner.IsClose(Vector3(8, 8, 8)));
+            }
+            // Just above the limit is accepted.
+            Vector3 outer = Vector3::CreateZero();
+            Vector3 inner = Vector3::CreateZero();
+            EXPECT_TRUE(ProbeFinite::ComputeTransformWrite(TransformWithScale(1.1e-4f), Vector3(1, 1, 1), Vector3(1, 1, 1), outer, inner).IsOk());
+        }
+
+        TEST(ProbeFiniteCheckTests, ScaledExtentsReaching2Pow40AreRejectedBeforeCommit)
+        {
+            // Finite input and finite scale, but base * scale >= 2^40.
+            const float base = FloatFromBits(0x4E800000u);  // 2^30
+            const float scale = FloatFromBits(0x49800000u); // 2^20
+            Vector3 scaled = Vector3(5, 5, 5);
+            const ProbeFinite::Diagnosis diagnosis =
+                ProbeFinite::ScaleExtents(Vector3(base, 1.0f, 1.0f), scale, ProbeFinite::Problem::InnerExtents, scaled);
+            EXPECT_FALSE(diagnosis.IsOk());
+            EXPECT_EQ(diagnosis.m_problem, ProbeFinite::Problem::InnerExtents);
+            EXPECT_EQ(diagnosis.m_index, 0u);
+            EXPECT_TRUE(scaled.IsClose(Vector3(5, 5, 5)));
+
+            // Through the model: the extents setter keeps the previous value.
+            ProbeModel probe;
+            ASSERT_TRUE(probe.SetTransform(TransformWithScale(FloatFromBits(0x49800000u))));
+            EXPECT_FALSE(probe.SetInner(Vector3(base, 1.0f, 1.0f)));
+            EXPECT_TRUE(probe.m_inner.IsClose(Vector3::CreateZero()));
+            EXPECT_TRUE(probe.SetInner(Vector3(1.0f, 1.0f, 1.0f)));
+            EXPECT_TRUE(probe.m_inner.IsClose(Vector3(scale, scale, scale)));
+        }
+
+        TEST(ProbeFiniteCheckTests, ScaleZeroIsRejectedAndTheNextValidTransformRecovers)
+        {
+            ProbeModel probe;
+            ASSERT_TRUE(probe.SetTransform(TransformWithScale(2.0f)));
+            ASSERT_TRUE(probe.SetOuter(Vector3(10, 10, 10)));
+            ASSERT_TRUE(probe.SetInner(Vector3(4, 4, 4)));
+            EXPECT_TRUE(probe.m_outer.IsClose(Vector3(20, 20, 20)));
+
+            // Scale 0 (and a denormal): rejected, state untouched, the stored extents are not zeroed or turned into Inf.
+            EXPECT_FALSE(probe.SetTransform(TransformWithScale(0.0f)));
+            EXPECT_FALSE(probe.SetTransform(TransformWithScale(FloatFromBits(0x00000001u))));
+            EXPECT_TRUE(probe.m_outer.IsClose(Vector3(20, 20, 20)));
+            EXPECT_TRUE(probe.m_inner.IsClose(Vector3(8, 8, 8)));
+            EXPECT_TRUE(ProbeFinite::IsVector3Finite(probe.m_outer));
+
+            // The next valid transform works and rescales from the unscaled base.
+            EXPECT_TRUE(probe.SetTransform(TransformWithScale(3.0f)));
+            EXPECT_TRUE(probe.m_outer.IsClose(Vector3(30, 30, 30)));
+            EXPECT_TRUE(probe.m_inner.IsClose(Vector3(12, 12, 12)));
+        }
+
+        TEST(ProbeFiniteCheckTests, ProbeAlreadyLeftWithBadStoredExtentsRecovers)
+        {
+            // A probe state as the first PR head could leave it: stored (scaled) extents 0 and Inf, previous scale 0. The unscaled
+            // bases are intact, and the next valid transform recomputes everything from them, with no division by the old scale.
+            ProbeModel probe;
+            probe.m_transform = TransformWithScale(0.0f);
+            probe.m_hasValidTransform = true;
+            probe.m_outerBase = Vector3(10, 10, 10);
+            probe.m_innerBase = Vector3(4, 4, 4);
+            probe.m_outer = Vector3::CreateZero();
+            const float inf = FloatFromBits(0x7F800000u);
+            probe.m_inner = Vector3(inf, 1.0f, 1.0f);
+            EXPECT_FALSE(ProbeFinite::DiagnoseProbeBounds(
+                probe.m_hasValidTransform, probe.m_transform, probe.m_inner, probe.m_outer, MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3::CreateZero()),
+                MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3::CreateZero())).IsOk());
+
+            EXPECT_TRUE(probe.SetTransform(TransformWithScale(1.5f)));
+            EXPECT_TRUE(probe.m_outer.IsClose(Vector3(15, 15, 15)));
+            EXPECT_TRUE(probe.m_inner.IsClose(Vector3(6, 6, 6)));
+        }
+
+        TEST(ProbeFiniteCheckTests, RejectedFirstTransformKeepsProbeSkippedUntilRecovered)
+        {
+            // AddReflectionProbe keeps the probe when its first transform is rejected: default transform, zero extents, skipped.
+            ProbeModel probe;
+            const float nan = FloatFromBits(0x7FC00000u);
+            EXPECT_FALSE(probe.SetTransform(Transform::CreateTranslation(Vector3(nan, 0, 0))));
+            EXPECT_FALSE(probe.m_hasValidTransform);
+            const Obb zeroObb = MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3::CreateZero());
+            const ProbeFinite::Diagnosis skipped = ProbeFinite::DiagnoseProbeBounds(
+                probe.m_hasValidTransform, probe.m_transform, probe.m_inner, probe.m_outer, zeroObb, zeroObb);
+            EXPECT_EQ(skipped.m_problem, ProbeFinite::Problem::NoValidTransform);
+
+            EXPECT_TRUE(probe.SetTransform(Transform::CreateTranslation(Vector3(1, 2, 3))));
+            EXPECT_TRUE(ProbeFinite::DiagnoseProbeBounds(
+                probe.m_hasValidTransform, probe.m_transform, probe.m_inner, probe.m_outer, zeroObb, zeroObb).IsOk());
+        }
+
+        TEST(ProbeFiniteCheckTests, DiagnosisNamesThePartAndTheRawBits)
+        {
+            const float nan = FloatFromBits(0x7FC00000u);
+            ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseTransform(Transform::CreateTranslation(Vector3(1, nan, 3)));
+            EXPECT_EQ(diagnosis.m_problem, ProbeFinite::Problem::Translation);
+            EXPECT_EQ(diagnosis.m_index, 1u);
+            EXPECT_EQ(diagnosis.m_bits, 0x7FC00000u);
+
+            Transform badRotation = Transform::CreateIdentity();
+            badRotation.SetRotation(QuaternionFromValues(0.0f, 0.0f, FloatFromBits(0xFF800000u), 1.0f));
+            diagnosis = ProbeFinite::DiagnoseTransform(badRotation);
+            EXPECT_EQ(diagnosis.m_problem, ProbeFinite::Problem::Rotation);
+            EXPECT_EQ(diagnosis.m_index, 2u);
+            EXPECT_EQ(diagnosis.m_bits, 0xFF800000u);
+
+            diagnosis = ProbeFinite::DiagnoseTransform(TransformWithScale(0.0f));
+            EXPECT_EQ(diagnosis.m_problem, ProbeFinite::Problem::ScaleTooSmall);
+
+            const Obb good = MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3(1, 1, 1));
+            const Obb badObb = MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3(1, 1, nan));
+            diagnosis = ProbeFinite::DiagnoseProbeBounds(true, Transform::CreateIdentity(), Vector3(1, 1, 1), Vector3(2, 2, 2), good, badObb);
+            EXPECT_EQ(diagnosis.m_problem, ProbeFinite::Problem::OuterObb);
+            EXPECT_EQ(diagnosis.m_index, 2u);
+            EXPECT_EQ(diagnosis.m_bits, 0x7FC00000u);
+        }
+
+        // ---- deterministic ties ------------------------------------------------------------------------------------------------
+
+        TEST(ProbeFiniteCheckTests, EqualVolumesAndNonBindableProbesOrderByKeyInEveryInputOrder)
+        {
+            const float nan = FloatFromBits(0x7FC00000u);
+            struct Entry
+            {
+                Obb m_inner;
+                Obb m_outer;
+                uint32_t m_key;
+            };
+            std::vector<Entry> entries;
+            for (uint32_t key = 0; key < 8; ++key)
+            {
+                const bool bad = (key % 4) == 3;
+                const float half = (key % 2) == 0 ? 1.0f : 2.0f;
+                entries.push_back({ MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), bad ? Vector3(nan, 1, 1) : Vector3(half, half, half)),
+                                    MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3(4, 4, 4)), key });
+            }
+            auto less = [](const Entry& lhs, const Entry& rhs)
+            {
+                return LargerFiniteProbeVolumeFirstWithTieBreak(lhs.m_inner, lhs.m_outer, lhs.m_key, rhs.m_inner, rhs.m_outer, rhs.m_key);
+            };
+
+            std::vector<uint32_t> reference;
+            std::mt19937 rng(7u);
+            for (int round = 0; round < 50; ++round)
+            {
+                std::vector<Entry> shuffled = entries;
+                std::shuffle(shuffled.begin(), shuffled.end(), rng);
+                std::sort(shuffled.begin(), shuffled.end(), less);
+                std::vector<uint32_t> keys;
+                for (const Entry& entry : shuffled)
+                {
+                    keys.push_back(entry.m_key);
+                }
+                if (round == 0)
+                {
+                    reference = keys;
+                }
+                EXPECT_EQ(keys, reference);
+            }
+            // Volume 8 probes (odd keys 1, 5) first by key, then volume 1 (0, 2, 4 -> 4 is even, 6), then the bad ones (3, 7).
+            const std::vector<uint32_t> expected = { 1u, 5u, 0u, 2u, 4u, 6u, 3u, 7u };
+            EXPECT_EQ(reference, expected);
         }
     } // namespace ProbeFiniteTest
 } // namespace UnitTest
