@@ -133,6 +133,7 @@ set(FILES
     Source/Decals/DecalTextureArray.cpp
     Source/Decals/AsyncLoadTracker.h
     Source/Decals/DecalTextureArrayFeatureProcessor.h
+    Source/Decals/DecalDataValidation.h
     Source/Decals/DecalTextureArrayFeatureProcessor.cpp    
     Source/DisplayMapper/AcesOutputTransformPass.cpp
     Source/DisplayMapper/AcesOutputTransformLutPass.cpp
