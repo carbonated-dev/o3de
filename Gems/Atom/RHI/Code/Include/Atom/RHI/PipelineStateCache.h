@@ -142,11 +142,19 @@ namespace AZ::RHI
         //! once per frame.
         void Compact();
 
-        //! Diagnostics only (read-only): the number of pipeline states currently held by the cache, summed over all active
-        //! libraries (read-only cache plus the pending cache not yet merged by Compact). Thread-local caches are not counted:
-        //! Compact() clears them every frame. Takes the library lock in shared mode; cheap enough for a per-sample log line.
+#if defined(CARBONATED)
+        //! CARBONATED: diagnostics only (read-only), for the game's memory stats line. Returns the number of pipeline states
+        //! currently held by the cache, summed over all active libraries: the read-only cache plus the pending cache not yet
+        //! merged by Compact(). The count includes entries that are still compiling and entries whose compilation failed (the
+        //! cache keeps both). Thread-local caches are not counted; Compact() clears them only when something was compiled
+        //! since the last Compact().
+        //! Takes m_mutex in shared mode, then each library's pending mutex (the same order as AcquirePipelineState).
+        //! Must NOT be called from inside the AcquirePipelineState, CompilePipelineState or Compact call stack: recursive
+        //! shared locking with a queued writer can deadlock. Meant for occasional samples (e.g. battle boundaries), not for
+        //! calling every frame.
         //! pOutLibraryCount, if not null, receives the number of active libraries.
         size_t GetPipelineStateCount(size_t* pOutLibraryCount = nullptr) const;
+#endif // defined(CARBONATED)
 
     private:
         PipelineStateCache(Device& device);
@@ -192,7 +200,12 @@ namespace AZ::RHI
 
             // A global, locked cache used to de-duplicate pipeline allocations / compilations.
             PipelineStateSet m_pendingCache;
+#if defined(CARBONATED)
+            // CARBONATED: mutable so the const GetPipelineStateCount() can lock it.
             mutable AZStd::mutex m_pendingCacheMutex;
+#else
+            AZStd::mutex m_pendingCacheMutex;
+#endif // defined(CARBONATED)
 
             // Tracks the number of pipeline states actively being compiled across all threads.
             AZStd::atomic_uint32_t m_pendingCompileCount = {0};

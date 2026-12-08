@@ -217,6 +217,8 @@ namespace AZ::RHI
         return nullptr;
     }
 
+#if defined(CARBONATED)
+    // CARBONATED: read-only pipeline state count for the game's memory stats (see the header for locking rules).
     size_t PipelineStateCache::GetPipelineStateCount(size_t* pOutLibraryCount) const
     {
         AZStd::shared_lock<AZStd::shared_mutex> lock(m_mutex);
@@ -243,6 +245,7 @@ namespace AZ::RHI
         }
         return pipelineStateCount;
     }
+#endif // defined(CARBONATED)
 
     void PipelineStateCache::Compact()
     {
