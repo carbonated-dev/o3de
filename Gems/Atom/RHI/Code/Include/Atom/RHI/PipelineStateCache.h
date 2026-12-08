@@ -145,8 +145,8 @@ namespace AZ::RHI
         //! Diagnostics only (read-only): the number of pipeline states currently held by the cache, summed over all active
         //! libraries (read-only cache plus the pending cache not yet merged by Compact). Thread-local caches are not counted:
         //! Compact() clears them every frame. Takes the library lock in shared mode; cheap enough for a per-sample log line.
-        //! outLibraryCount, if not null, receives the number of active libraries.
-        size_t GetPipelineStateCount(size_t* outLibraryCount = nullptr) const;
+        //! pOutLibraryCount, if not null, receives the number of active libraries.
+        size_t GetPipelineStateCount(size_t* pOutLibraryCount = nullptr) const;
 
     private:
         PipelineStateCache(Device& device);

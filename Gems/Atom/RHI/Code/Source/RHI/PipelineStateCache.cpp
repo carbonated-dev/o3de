@@ -217,7 +217,7 @@ namespace AZ::RHI
         return nullptr;
     }
 
-    size_t PipelineStateCache::GetPipelineStateCount(size_t* outLibraryCount) const
+    size_t PipelineStateCache::GetPipelineStateCount(size_t* pOutLibraryCount) const
     {
         AZStd::shared_lock<AZStd::shared_mutex> lock(m_mutex);
 
@@ -237,9 +237,9 @@ namespace AZ::RHI
             ++libraryCount;
         }
 
-        if (outLibraryCount != nullptr)
+        if (pOutLibraryCount != nullptr)
         {
-            *outLibraryCount = libraryCount;
+            *pOutLibraryCount = libraryCount;
         }
         return pipelineStateCount;
     }
