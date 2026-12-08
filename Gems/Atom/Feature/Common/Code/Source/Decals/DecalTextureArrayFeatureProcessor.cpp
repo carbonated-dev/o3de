@@ -70,7 +70,8 @@ namespace AZ
                         "DecalTextureArrayFeatureProcessor",
                         "CullDecals skipped %u of %zu decals with a non-finite or out-of-range (|x| >= 2^62) position, half size or "
                         "orientation (occurrence %llu, logging the first and every %lluth). First bad index %u: position (%g, %g, %g) "
-                        "bits (0x%08x, 0x%08x, 0x%08x), half size (%g, %g, %g); view position (%g, %g, %g).%s",
+                        "bits (0x%08x, 0x%08x, 0x%08x), half size (%g, %g, %g) bits (0x%08x, 0x%08x, 0x%08x), quaternion (%g, %g, %g, %g) "
+                        "bits (0x%08x, 0x%08x, 0x%08x, 0x%08x); view position (%g, %g, %g).%s",
                         collectResult.m_skippedCount,
                         decalCount,
                         static_cast<unsigned long long>(occurrence),
@@ -85,6 +86,17 @@ namespace AZ
                         static_cast<double>(firstBad.m_halfSize[0]),
                         static_cast<double>(firstBad.m_halfSize[1]),
                         static_cast<double>(firstBad.m_halfSize[2]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_halfSize[0]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_halfSize[1]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_halfSize[2]),
+                        static_cast<double>(firstBad.m_quaternion[0]),
+                        static_cast<double>(firstBad.m_quaternion[1]),
+                        static_cast<double>(firstBad.m_quaternion[2]),
+                        static_cast<double>(firstBad.m_quaternion[3]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_quaternion[0]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_quaternion[1]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_quaternion[2]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_quaternion[3]),
                         static_cast<double>(pViewPosition[0]),
                         static_cast<double>(pViewPosition[1]),
                         static_cast<double>(pViewPosition[2]),
@@ -95,7 +107,7 @@ namespace AZ
                     AZ_Printf(
                         "DecalTextureArrayFeatureProcessor",
                         "CullDecals: view position (%g, %g, %g) is unusable for %zu decals (occurrence %llu, logging the first and every "
-                        "%llu th).%s",
+                        "%lluth).%s",
                         static_cast<double>(pViewPosition[0]),
                         static_cast<double>(pViewPosition[1]),
                         static_cast<double>(pViewPosition[2]),
@@ -583,14 +595,28 @@ namespace AZ
             {
 #if defined(CARBONATED)
                 // We don't lock SetDecalTransform, the other SetDecal functions used will handle their own locks.
-                if (!IsVectorValid(world.GetTranslation()))
+                // Validate all three parts first and write nothing if any is bad, so the decal never ends up with a mix of the
+                // previous and the new transform.
+                const AZ::Vector3 newHalfSize = nonUniformScale * world.GetUniformScale();
+                const bool translationValid = IsVectorValid(world.GetTranslation());
+                const bool halfSizeValid = IsVectorValid(newHalfSize);
+                const bool rotationValid = IsQuaternionValid(world.GetRotation());
+                if (!translationValid || !halfSizeValid || !rotationValid)
                 {
                     LogDecalWriteProblem(
-                        "SetDecalTransform", handle.GetIndex(), "rejected: non-finite or out-of-range world translation, kept the previous transform");
+                        "SetDecalTransform",
+                        handle.GetIndex(),
+                        !translationValid ? "rejected: non-finite or out-of-range world translation, kept the previous transform"
+                            : !halfSizeValid ? "rejected: non-finite or out-of-range half size (scale), kept the previous transform"
+                                             : "rejected: non-finite or out-of-range rotation, kept the previous transform");
                     return;
                 }
 #endif
+#if defined(CARBONATED)
+                SetDecalHalfSize(handle, newHalfSize);
+#else
                 SetDecalHalfSize(handle, nonUniformScale * world.GetUniformScale());
+#endif
                 SetDecalPosition(handle, world.GetTranslation());
                 SetDecalOrientation(handle, world.GetRotation());
 
