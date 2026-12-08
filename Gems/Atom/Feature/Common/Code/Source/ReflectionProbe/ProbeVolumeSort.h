@@ -9,16 +9,18 @@
 #pragma once
 
 #include <AzCore/Math/Obb.h>
+#include <ReflectionProbe/ProbeFiniteCheck.h>
 
 namespace AZ
 {
     namespace Render
     {
-        // Obb::IsFinite covers position, rotation, and half-lengths. Both boxes must pass.
+        // ProbeFinite::IsObbFinite covers position, rotation, and half-lengths (Obb::IsFinite folds to true under -ffast-math,
+        // so it isn't used). Both boxes must pass.
         // A finite outer OBB with a NaN inner volume is not bindable.
         inline bool ProbeObbsAreBindable(const Obb& innerObb, const Obb& outerObb)
         {
-            return innerObb.IsFinite() && outerObb.IsFinite();
+            return ProbeFinite::IsObbFinite(innerObb) && ProbeFinite::IsObbFinite(outerObb);
         }
 
         // Descending inner-volume order. Non-finite inner or outer OBBs sort last and compare

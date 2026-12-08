@@ -8,6 +8,8 @@
 
 #include <ReflectionProbe/ReflectionProbe.h>
 #include <ReflectionProbe/ProbeVolumeSort.h>
+#include <ReflectionProbe/ProbeFiniteCheck.h>
+#include <AzCore/std/parallel/atomic.h>
 #include <ReflectionProbe/ReflectionProbeFeatureProcessor.h>
 #include <Atom/RHI/RHISystemInterface.h>
 #include <Atom/RPI.Public/Pass/Pass.h>
@@ -120,12 +122,43 @@ namespace AZ
             m_cullable.SetDebugName(AZ::Name("ReflectionProbe Volume"));
         }
 
+#if defined(CARBONATED)
+        namespace
+        {
+            AZStd::atomic<uint64_t> s_simulateSkipOccurrences{ 0 };
+            AZStd::atomic<uint64_t> s_rejectedWriteOccurrences{ 0 };
+
+            // AZ_Warning/AZ_Error compile out in Release, so a rejected write would be silent there. AZ_Printf stays.
+            void LogRejectedWrite(const char* functionName, const char* detail)
+            {
+                const uint64_t occurrence = ++s_rejectedWriteOccurrences;
+                if (ProbeFinite::ShouldLogOccurrence(occurrence))
+                {
+                    AZ_Printf(
+                        "ReflectionProbe",
+                        "%s rejected: %s; kept the previous value (occurrence %llu, logging the first and every 600th).",
+                        functionName,
+                        detail,
+                        static_cast<unsigned long long>(occurrence));
+                }
+            }
+        } // namespace
+#endif
+
         void ReflectionProbe::Simulate(uint32_t probeIndex)
         {
 #if defined(CARBONATED)
             if (!HasFiniteBounds())
             {
-                AZ_WarningOnce("ReflectionProbe", false, "Simulate skipped a non-finite reflection probe.");
+                const uint64_t occurrence = ++s_simulateSkipOccurrences;
+                if (ProbeFinite::ShouldLogOccurrence(occurrence))
+                {
+                    AZ_Printf(
+                        "ReflectionProbe",
+                        "Simulate skipped a reflection probe with a non-finite or out-of-range transform, extents or bounds "
+                        "(occurrence %llu, logging the first and every 600th).",
+                        static_cast<unsigned long long>(occurrence));
+                }
                 // RemoveEntry is a no-op when the probe was never registered.
                 m_scene->GetCullingScene()->UnregisterCullable(m_cullable);
                 return;
@@ -234,11 +267,9 @@ namespace AZ
             // scale poisons those extents even if the new transform is rejected afterwards.
             const float previousScale = m_transform.GetUniformScale();
 #if defined(CARBONATED)
-            if (!transform.GetTranslation().IsFinite() || !transform.GetRotation().IsFinite() ||
-                !AZ::IsFiniteFloat(transform.GetUniformScale()) || !AZ::IsFiniteFloat(previousScale) || previousScale == 0.0f)
+            if (!ProbeFinite::IsTransformFinite(transform) || !ProbeFinite::IsFloatFinite(previousScale) || previousScale == 0.0f)
             {
-                AZ_ErrorOnce(
-                    "ReflectionProbe", false, "SetTransform rejected: non-finite transform or zero previous scale.");
+                LogRejectedWrite("SetTransform", "non-finite or out-of-range transform, or zero previous scale");
                 return false;
             }
 #endif
@@ -267,9 +298,9 @@ namespace AZ
         bool ReflectionProbe::SetOuterExtents(const AZ::Vector3& outerExtents)
         {
 #if defined(CARBONATED)
-            if (!outerExtents.IsFinite() || !AZ::IsFiniteFloat(m_transform.GetUniformScale()))
+            if (!ProbeFinite::IsVector3Finite(outerExtents) || !ProbeFinite::IsTransformFinite(m_transform))
             {
-                AZ_WarningOnce("ReflectionProbe", false, "SetOuterExtents rejected: non-finite extents or scale.");
+                LogRejectedWrite("SetOuterExtents", "non-finite or out-of-range extents or probe transform");
                 return false;
             }
 #endif
@@ -282,9 +313,9 @@ namespace AZ
         bool ReflectionProbe::SetInnerExtents(const AZ::Vector3& innerExtents)
         {
 #if defined(CARBONATED)
-            if (!innerExtents.IsFinite() || !AZ::IsFiniteFloat(m_transform.GetUniformScale()))
+            if (!ProbeFinite::IsVector3Finite(innerExtents) || !ProbeFinite::IsTransformFinite(m_transform))
             {
-                AZ_WarningOnce("ReflectionProbe", false, "SetInnerExtents rejected: non-finite extents or scale.");
+                LogRejectedWrite("SetInnerExtents", "non-finite or out-of-range extents or probe transform");
                 return false;
             }
 #endif
@@ -296,11 +327,9 @@ namespace AZ
 
         bool ReflectionProbe::HasFiniteBounds() const
         {
-            return m_transform.GetTranslation().IsFinite()
-                && m_transform.GetRotation().IsFinite()
-                && AZ::IsFiniteFloat(m_transform.GetUniformScale())
-                && m_innerExtents.IsFinite()
-                && m_outerExtents.IsFinite()
+            return ProbeFinite::IsTransformFinite(m_transform)
+                && ProbeFinite::IsVector3Finite(m_innerExtents)
+                && ProbeFinite::IsVector3Finite(m_outerExtents)
                 && ProbeObbsAreBindable(m_innerObbWs, m_outerObbWs);
         }
 

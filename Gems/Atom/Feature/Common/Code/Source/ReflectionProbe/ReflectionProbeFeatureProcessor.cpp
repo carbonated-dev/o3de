@@ -8,6 +8,8 @@
 
 #include <ReflectionProbe/ReflectionProbeFeatureProcessor.h>
 #include <ReflectionProbe/ProbeVolumeSort.h>
+#include <ReflectionProbe/ProbeFiniteCheck.h>
+#include <AzCore/std/parallel/atomic.h>
 
 #include <AzCore/Serialization/SerializeContext.h>
 #include <Atom/RPI.Public/RPIUtils.h>
@@ -25,6 +27,13 @@ namespace AZ
 {
     namespace Render
     {
+#if defined(CARBONATED)
+        namespace
+        {
+            AZStd::atomic<uint64_t> s_findProbesSkipOccurrences{ 0 };
+        }
+#endif
+
         void ReflectionProbeFeatureProcessor::Reflect(ReflectContext* context)
         {
             if (auto* serializeContext = azrtti_cast<SerializeContext*>(context))
@@ -537,10 +546,15 @@ namespace AZ
                                     if (!ProbeObbsAreBindable(reflectionProbe->GetInnerObbWs(), reflectionProbe->GetOuterObbWs()) ||
                                         !reflectionProbe->HasFiniteBounds())
                                     {
-                                        AZ_WarningOnce(
-                                            "ReflectionProbeFeatureProcessor",
-                                            false,
-                                            "FindReflectionProbes skipped a non-finite reflection probe.");
+                                        const uint64_t occurrence = ++s_findProbesSkipOccurrences;
+                                        if (ProbeFinite::ShouldLogOccurrence(occurrence))
+                                        {
+                                            AZ_Printf(
+                                                "ReflectionProbeFeatureProcessor",
+                                                "FindReflectionProbes skipped a reflection probe with a non-finite or out-of-range "
+                                                "transform, extents or bounds (occurrence %llu, logging the first and every 600th).",
+                                                static_cast<unsigned long long>(occurrence));
+                                        }
                                         continue;
                                     }
 #endif
