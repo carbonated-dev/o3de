@@ -12,6 +12,9 @@
 #include <Atom/RHI.Reflect/SamplerState.h>
 #include <Atom/RHI.Reflect/Vulkan/ShaderStageFunction.h>
 #include <Atom/RHI.Reflect/VkAllocator.h>
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+#include <RHI/PipelineCreateSerialize.h>
+#endif
 
 namespace AZ
 {
@@ -203,8 +206,14 @@ namespace AZ
             createInfo.basePipelineHandle = nullptr;
             createInfo.basePipelineIndex = 0;
 
-            [[maybe_unused]] VkResult result = device.GetContext().CreateRayTracingPipelinesKHR(
-                device.GetNativeDevice(), nullptr, nullptr, 1, &createInfo, VkSystemAllocator::Get(), &m_pipeline);
+            [[maybe_unused]] VkResult result = VK_SUCCESS;
+            {
+#if defined(CARBONATED) && defined(AZ_PLATFORM_ANDROID)
+                PipelineCreateSerializeScope pipelineCreateSerializeScope(device.GetPhysicalDevice().GetDescriptor().m_vendorId);
+#endif
+                result = device.GetContext().CreateRayTracingPipelinesKHR(
+                    device.GetNativeDevice(), nullptr, nullptr, 1, &createInfo, VkSystemAllocator::Get(), &m_pipeline);
+            }
             AZ_Assert(result == VK_SUCCESS, "vkCreateRayTracingPipelinesKHR failed");
 
             // retrieve the shader handles
