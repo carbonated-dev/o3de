@@ -91,13 +91,6 @@ namespace AZ
                     IsVector3Finite(obb.GetHalfLengths());
             }
 
-            //! Translation, rotation and uniform scale.
-            inline bool IsTransformFinite(const Transform& transform)
-            {
-                const float scale = transform.GetUniformScale();
-                return IsVector3Finite(transform.GetTranslation()) && IsQuaternionFinite(transform.GetRotation()) && IsFloatFinite(scale);
-            }
-
             //! Rate-limited log decision (first occurrence, then every 600th). The caller owns the counter; the probe keeps one per
             //! probe and log kind, so one noisy probe can't use up the budget of the others.
             inline bool ShouldLogOccurrence(uint64_t occurrence)
@@ -114,6 +107,7 @@ namespace AZ
             {
                 None,
                 NoValidTransform, // no SetTransform has succeeded yet
+                Collapsed, // the last SetTransform had a finite scale <= MinProbeScale: the probe is disabled until a valid scale
                 Translation,
                 Rotation,
                 Scale,
@@ -132,6 +126,8 @@ namespace AZ
                     return "none";
                 case Problem::NoValidTransform:
                     return "transform (no valid SetTransform yet)";
+                case Problem::Collapsed:
+                    return "scale collapsed (<= 1e-4, probe disabled until a valid scale)";
                 case Problem::Translation:
                     return "translation";
                 case Problem::Rotation:
@@ -278,9 +274,71 @@ namespace AZ
                 return diagnosis;
             }
 
+            //! What SetTransform does with a requested transform.
+            enum class TransformWriteOutcome : uint8_t
+            {
+                Apply, // everything valid: commit the transform and the rescaled extents
+                Collapse, // translation and rotation valid, scale finite but <= MinProbeScale (zero, denormal, tiny, negative)
+                Reject, // NaN/Inf/out-of-range translation, rotation or scale, or bad rescaled extents: commit nothing
+            };
+
+            struct TransformWritePlan
+            {
+                TransformWriteOutcome m_outcome = TransformWriteOutcome::Reject;
+                Diagnosis m_diagnosis; // why it collapsed or was rejected
+                Transform m_transform = Transform::CreateIdentity(); // the transform to commit (Apply, Collapse)
+                Vector3 m_outerExtents = Vector3::CreateZero(); // the scaled extents to commit (Apply, Collapse)
+                Vector3 m_innerExtents = Vector3::CreateZero();
+            };
+
+            //! Plans a SetTransform without touching the probe.
+            //! - Apply: the requested transform, extents = base * new scale.
+            //! - Collapse: a scale of 0 used to collapse the extents so the probe disappeared, and scripts/animation rely on that.
+            //!   Keep that visible behavior without poisoning the stored state: commit the requested translation and rotation, keep
+            //!   the current (valid) scale so the extents setters still work, and let the caller mark the probe collapsed, which
+            //!   makes it skipped by Simulate and FindReflectionProbes. The next valid scale recomputes the extents from the bases.
+            //! - Reject: commit nothing.
+            //! currentScale is the scale of the committed transform, always > MinProbeScale (1 for a new probe).
+            inline TransformWritePlan PlanTransformWrite(
+                const Transform& requested, float currentScale, const Vector3& outerBase, const Vector3& innerBase)
+            {
+                TransformWritePlan plan;
+                plan.m_diagnosis = ComputeTransformWrite(requested, outerBase, innerBase, plan.m_outerExtents, plan.m_innerExtents);
+                if (plan.m_diagnosis.IsOk())
+                {
+                    plan.m_outcome = TransformWriteOutcome::Apply;
+                    plan.m_transform = requested;
+                    return plan;
+                }
+                if (plan.m_diagnosis.m_problem != Problem::ScaleTooSmall)
+                {
+                    plan.m_outcome = TransformWriteOutcome::Reject;
+                    return plan;
+                }
+
+                Transform collapsed = requested;
+                collapsed.SetUniformScale(currentScale);
+                Vector3 outer = Vector3::CreateZero();
+                Vector3 inner = Vector3::CreateZero();
+                const Diagnosis keptScaleDiagnosis = ComputeTransformWrite(collapsed, outerBase, innerBase, outer, inner);
+                if (!keptScaleDiagnosis.IsOk())
+                {
+                    // The kept scale or the bases are bad (shouldn't happen: both were validated when committed). Reject.
+                    plan.m_outcome = TransformWriteOutcome::Reject;
+                    plan.m_diagnosis = keptScaleDiagnosis;
+                    return plan;
+                }
+                plan.m_outcome = TransformWriteOutcome::Collapse;
+                plan.m_transform = collapsed;
+                plan.m_outerExtents = outer;
+                plan.m_innerExtents = inner;
+                return plan;
+            }
+
             //! Whether a probe can be simulated and bound, and if not, which part is bad.
             inline Diagnosis DiagnoseProbeBounds(
                 bool hasValidTransform,
+                bool isCollapsed,
                 const Transform& transform,
                 const Vector3& innerExtents,
                 const Vector3& outerExtents,
@@ -293,18 +351,21 @@ namespace AZ
                     diagnosis.m_problem = Problem::NoValidTransform;
                     return diagnosis;
                 }
+                if (isCollapsed)
+                {
+                    diagnosis.m_problem = Problem::Collapsed;
+                    return diagnosis;
+                }
                 diagnosis = DiagnoseTransform(transform);
                 if (!diagnosis.IsOk())
                 {
                     return diagnosis;
                 }
                 diagnosis = Diagnosis();
-                if (DiagnoseVector3(innerExtents, Problem::InnerExtents, diagnosis) ||
+                // Each Diagnose* call fills the diagnosis and returns true on the first bad part; the || stops there.
+                DiagnoseVector3(innerExtents, Problem::InnerExtents, diagnosis) ||
                     DiagnoseVector3(outerExtents, Problem::OuterExtents, diagnosis) ||
-                    DiagnoseObb(innerObb, Problem::InnerObb, diagnosis) || DiagnoseObb(outerObb, Problem::OuterObb, diagnosis))
-                {
-                    return diagnosis;
-                }
+                    DiagnoseObb(innerObb, Problem::InnerObb, diagnosis) || DiagnoseObb(outerObb, Problem::OuterObb, diagnosis);
                 return diagnosis;
             }
         } // namespace ProbeFinite

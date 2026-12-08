@@ -108,9 +108,19 @@ namespace AZ
             const AZ::Uuid& GetUuid() const { return m_uuid; }
 
 #if defined(CARBONATED)
-            // Logs (rate limited, per probe, also in Release) that this probe is skipped, with its UUID, the failing part and the
-            // raw bits of the first bad float. callerName is "Simulate" or "FindReflectionProbes".
-            void LogSkipped(const char* callerName) const;
+            // Per-probe log counters (first occurrence, then every 600th), one per kind of log.
+            enum LogKind : uint32_t
+            {
+                LogKindRejectedWrite,
+                LogKindSimulateSkip,
+                LogKindFindSkip,
+                LogKindBake,
+                LogKindCount
+            };
+
+            // Logs (rate limited, per probe and kind, also in Release) that this probe is skipped, with its UUID, the failing
+            // part and the raw bits of the first bad float.
+            void LogSkipped(LogKind kind, const char* callerName) const;
 #endif
 
             // initiates the reflection probe bake and invokes the callback when the cubemap is finished rendering
@@ -164,14 +174,9 @@ namespace AZ
             // False until the first SetTransform succeeds. A probe whose first transform was rejected is kept (so the handle stays
             // usable and a later valid transform recovers it) but is skipped by Simulate and FindReflectionProbes.
             bool m_hasValidTransform = false;
-            // Per-probe log counters (first occurrence, then every 600th), one per kind of log.
-            enum LogKind : uint32_t
-            {
-                LogKindRejectedWrite,
-                LogKindSimulateSkip,
-                LogKindFindSkip,
-                LogKindCount
-            };
+            // True after a SetTransform with a finite scale <= 1e-4 (a collapse, e.g. scaling the entity to 0 to hide it). The probe
+            // is skipped by Simulate and FindReflectionProbes until the next SetTransform with a valid scale.
+            bool m_isCollapsed = false;
             mutable AZStd::atomic<uint64_t> m_logOccurrences[LogKindCount] = {};
             void LogProblem(LogKind kind, const char* functionName, const char* message, const ProbeFinite::Diagnosis& diagnosis) const;
 #endif

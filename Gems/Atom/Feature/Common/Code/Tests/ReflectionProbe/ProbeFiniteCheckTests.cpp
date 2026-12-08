@@ -22,12 +22,13 @@
 //    -O2 -ffast-math -S and confirm the exponent compare (and 0x7f800000 / cmp 0x53000000) and the empty asm markers are present.
 //    The PR comment records that check for x86-64 and aarch64-linux-android24.
 //  - ReflectionProbe itself needs the Atom/RPI tree, so the SetTransform/extents commit logic is tested through the pure
-//    helpers it calls (ComputeTransformWrite, ScaleExtents, DiagnoseProbeBounds) and a small model of its state.
+//    helpers it calls (PlanTransformWrite, ComputeTransformWrite, ScaleExtents, DiagnoseProbeBounds) and a small model of its state.
 
 #include <AzCore/Math/Obb.h>
 #include <AzCore/Math/Quaternion.h>
 #include <AzCore/Math/Transform.h>
 #include <AzCore/Math/Vector3.h>
+#include <AzCore/std/containers/array.h>
 #include <ReflectionProbe/ProbeFiniteCheck.h>
 #include <ReflectionProbe/ProbeVolumeSort.h>
 
@@ -139,11 +140,11 @@ namespace UnitTest
                     Vector3(1, 2, 3), Quaternion::CreateIdentity(), Vector3(1, bad, 1))));
 
                 Transform transform = Transform::CreateIdentity();
-                EXPECT_TRUE(ProbeFinite::IsTransformFinite(transform));
+                EXPECT_TRUE(ProbeFinite::DiagnoseTransform(transform).IsOk());
                 transform.SetUniformScale(bad);
-                EXPECT_FALSE(ProbeFinite::IsTransformFinite(transform)) << std::hex << badBits;
+                EXPECT_FALSE(ProbeFinite::DiagnoseTransform(transform).IsOk()) << std::hex << badBits;
                 transform = Transform::CreateTranslation(Vector3(0, bad, 0));
-                EXPECT_FALSE(ProbeFinite::IsTransformFinite(transform)) << std::hex << badBits;
+                EXPECT_FALSE(ProbeFinite::DiagnoseTransform(transform).IsOk()) << std::hex << badBits;
             }
         }
 
@@ -275,22 +276,31 @@ namespace UnitTest
             Vector3 m_outer = Vector3::CreateZero();
             Vector3 m_inner = Vector3::CreateZero();
             bool m_hasValidTransform = false;
+            bool m_isCollapsed = false;
 
+            // Same steps as ReflectionProbe::SetTransform: plan, then commit on Apply or Collapse.
             bool SetTransform(const Transform& transform)
             {
-                Vector3 newOuter = Vector3::CreateZero();
-                Vector3 newInner = Vector3::CreateZero();
-                const ProbeFinite::Diagnosis diagnosis =
-                    ProbeFinite::ComputeTransformWrite(transform, m_outerBase, m_innerBase, newOuter, newInner);
-                if (!diagnosis.IsOk())
+                const ProbeFinite::TransformWritePlan plan =
+                    ProbeFinite::PlanTransformWrite(transform, m_transform.GetUniformScale(), m_outerBase, m_innerBase);
+                if (plan.m_outcome == ProbeFinite::TransformWriteOutcome::Reject)
                 {
                     return false;
                 }
-                m_transform = transform;
+                m_transform = plan.m_transform;
                 m_hasValidTransform = true;
-                m_outer = newOuter;
-                m_inner = newInner;
+                m_isCollapsed = plan.m_outcome == ProbeFinite::TransformWriteOutcome::Collapse;
+                m_outer = plan.m_outerExtents;
+                m_inner = plan.m_innerExtents;
                 return true;
+            }
+
+            // Same as ReflectionProbe::HasFiniteBounds, with the OBBs built the way the probe builds them.
+            ProbeFinite::Diagnosis Bounds() const
+            {
+                const Obb outerObb = MakeObb(m_transform.GetTranslation(), m_transform.GetRotation(), m_outer / 2.0f);
+                const Obb innerObb = MakeObb(m_transform.GetTranslation(), m_transform.GetRotation(), m_inner / 2.0f);
+                return ProbeFinite::DiagnoseProbeBounds(m_hasValidTransform, m_isCollapsed, m_transform, m_inner, m_outer, innerObb, outerObb);
             }
 
             bool SetOuter(const Vector3& extents)
@@ -328,7 +338,9 @@ namespace UnitTest
             }
         };
 
-        TEST(ProbeFiniteCheckTests, ZeroDenormalTinyAndNegativeScaleAreRejected)
+        // ComputeTransformWrite (the plain validate-and-rescale step) refuses all of these. PlanTransformWrite then turns the finite
+        // ones (ScaleTooSmall) into a collapse; see ScaleZeroCollapsesTheProbeAndAValidScaleRestoresIt.
+        TEST(ProbeFiniteCheckTests, ZeroDenormalTinyAndNegativeScaleAreNotWrittenAsScale)
         {
             const uint32_t badScaleBits[] = {
                 0x00000000u, // 0
@@ -383,25 +395,97 @@ namespace UnitTest
             EXPECT_TRUE(probe.m_inner.IsClose(Vector3(scale, scale, scale)));
         }
 
-        TEST(ProbeFiniteCheckTests, ScaleZeroIsRejectedAndTheNextValidTransformRecovers)
+        TEST(ProbeFiniteCheckTests, ScaleZeroCollapsesTheProbeAndAValidScaleRestoresIt)
         {
             ProbeModel probe;
             ASSERT_TRUE(probe.SetTransform(TransformWithScale(2.0f)));
             ASSERT_TRUE(probe.SetOuter(Vector3(10, 10, 10)));
             ASSERT_TRUE(probe.SetInner(Vector3(4, 4, 4)));
             EXPECT_TRUE(probe.m_outer.IsClose(Vector3(20, 20, 20)));
+            EXPECT_TRUE(probe.Bounds().IsOk());
 
-            // Scale 0 (and a denormal): rejected, state untouched, the stored extents are not zeroed or turned into Inf.
-            EXPECT_FALSE(probe.SetTransform(TransformWithScale(0.0f)));
-            EXPECT_FALSE(probe.SetTransform(TransformWithScale(FloatFromBits(0x00000001u))));
+            // Scale 0 at a new position: a collapse. Returns true (meshes rebind), the position and rotation are applied, the last
+            // valid scale is kept, nothing becomes 0 or Inf, and the probe is disabled (skipped by Simulate and Find).
+            Transform hidden = Transform::CreateTranslation(Vector3(5, 6, 7));
+            hidden.SetRotation(Quaternion::CreateRotationZ(0.5f));
+            hidden.SetUniformScale(0.0f);
+            EXPECT_TRUE(probe.SetTransform(hidden));
+            EXPECT_TRUE(probe.m_isCollapsed);
+            EXPECT_TRUE(probe.m_transform.GetTranslation().IsClose(Vector3(5, 6, 7)));
+            EXPECT_TRUE(probe.m_transform.GetRotation().IsClose(Quaternion::CreateRotationZ(0.5f)));
+            EXPECT_EQ(probe.m_transform.GetUniformScale(), 2.0f);
             EXPECT_TRUE(probe.m_outer.IsClose(Vector3(20, 20, 20)));
-            EXPECT_TRUE(probe.m_inner.IsClose(Vector3(8, 8, 8)));
-            EXPECT_TRUE(ProbeFinite::IsVector3Finite(probe.m_outer));
+            EXPECT_TRUE(ProbeFinite::IsVector3Finite(probe.m_inner));
+            EXPECT_EQ(probe.Bounds().m_problem, ProbeFinite::Problem::Collapsed);
 
-            // The next valid transform works and rescales from the unscaled base.
+            // Extents written while collapsed apply against the kept scale and keep their base for the restore.
+            EXPECT_TRUE(probe.SetInner(Vector3(3, 3, 3)));
+            EXPECT_TRUE(probe.m_isCollapsed);
+
+            // A valid scale restores it: not collapsed, extents recomputed from the bases.
+            EXPECT_TRUE(probe.SetTransform(TransformWithScale(1.0f)));
+            EXPECT_FALSE(probe.m_isCollapsed);
+            EXPECT_TRUE(probe.m_outer.IsClose(Vector3(10, 10, 10)));
+            EXPECT_TRUE(probe.m_inner.IsClose(Vector3(3, 3, 3)));
+            EXPECT_TRUE(probe.Bounds().IsOk());
             EXPECT_TRUE(probe.SetTransform(TransformWithScale(3.0f)));
             EXPECT_TRUE(probe.m_outer.IsClose(Vector3(30, 30, 30)));
-            EXPECT_TRUE(probe.m_inner.IsClose(Vector3(12, 12, 12)));
+            EXPECT_TRUE(probe.m_inner.IsClose(Vector3(9, 9, 9)));
+        }
+
+        TEST(ProbeFiniteCheckTests, DenormalTinyAndNegativeScalesCollapseButNanInfScaleOrPoseAreRejected)
+        {
+            const uint32_t collapseBits[] = { 0x00000000u, 0x80000000u, 0x00000001u, 0x007FFFFFu, 0x38D1B717u /*1e-4*/, 0xBF800000u /*-1*/ };
+            for (uint32_t bits : collapseBits)
+            {
+                ProbeModel probe;
+                ASSERT_TRUE(probe.SetTransform(TransformWithScale(2.0f)));
+                ASSERT_TRUE(probe.SetOuter(Vector3(1, 1, 1)));
+                EXPECT_TRUE(probe.SetTransform(TransformWithScale(FloatFromBits(bits)))) << std::hex << bits;
+                EXPECT_TRUE(probe.m_isCollapsed) << std::hex << bits;
+                EXPECT_EQ(probe.m_transform.GetUniformScale(), 2.0f) << std::hex << bits;
+                EXPECT_TRUE(probe.m_outer.IsClose(Vector3(2, 2, 2))) << std::hex << bits;
+                EXPECT_EQ(probe.Bounds().m_problem, ProbeFinite::Problem::Collapsed) << std::hex << bits;
+                EXPECT_TRUE(probe.SetTransform(TransformWithScale(2.0f)));
+                EXPECT_FALSE(probe.m_isCollapsed);
+            }
+
+            const float nan = FloatFromBits(0x7FC00000u);
+            const float inf = FloatFromBits(0x7F800000u);
+            ProbeModel probe;
+            ASSERT_TRUE(probe.SetTransform(Transform::CreateTranslation(Vector3(1, 2, 3))));
+            const Transform before = probe.m_transform;
+            // NaN/Inf scale: rejected, nothing committed, not collapsed.
+            EXPECT_FALSE(probe.SetTransform(TransformWithScale(nan)));
+            EXPECT_FALSE(probe.SetTransform(TransformWithScale(inf)));
+            // A zero scale with a bad position or rotation is a rejection too (the pose is checked first).
+            Transform badPose = Transform::CreateTranslation(Vector3(nan, 0, 0));
+            badPose.SetUniformScale(0.0f);
+            EXPECT_FALSE(probe.SetTransform(badPose));
+            Transform badRotation = Transform::CreateIdentity();
+            badRotation.SetRotation(QuaternionFromValues(inf, 0.0f, 0.0f, 1.0f));
+            badRotation.SetUniformScale(0.0f);
+            EXPECT_FALSE(probe.SetTransform(badRotation));
+            EXPECT_FALSE(probe.m_isCollapsed);
+            EXPECT_TRUE(probe.m_transform.GetTranslation().IsClose(before.GetTranslation()));
+            EXPECT_TRUE(probe.Bounds().IsOk());
+        }
+
+        TEST(ProbeFiniteCheckTests, FirstTransformWithScaleZeroCollapsesAndRestores)
+        {
+            ProbeModel probe;
+            Transform first = Transform::CreateTranslation(Vector3(4, 0, 0));
+            first.SetUniformScale(0.0f);
+            EXPECT_TRUE(probe.SetTransform(first));
+            EXPECT_TRUE(probe.m_hasValidTransform);
+            EXPECT_TRUE(probe.m_isCollapsed);
+            EXPECT_EQ(probe.m_transform.GetUniformScale(), 1.0f);
+            EXPECT_EQ(probe.Bounds().m_problem, ProbeFinite::Problem::Collapsed);
+            ASSERT_TRUE(probe.SetOuter(Vector3(6, 6, 6)));
+            EXPECT_TRUE(probe.SetTransform(TransformWithScale(0.5f)));
+            EXPECT_FALSE(probe.m_isCollapsed);
+            EXPECT_TRUE(probe.m_outer.IsClose(Vector3(3, 3, 3)));
+            EXPECT_TRUE(probe.Bounds().IsOk());
         }
 
         TEST(ProbeFiniteCheckTests, ProbeAlreadyLeftWithBadStoredExtentsRecovers)
@@ -417,7 +501,7 @@ namespace UnitTest
             const float inf = FloatFromBits(0x7F800000u);
             probe.m_inner = Vector3(inf, 1.0f, 1.0f);
             EXPECT_FALSE(ProbeFinite::DiagnoseProbeBounds(
-                probe.m_hasValidTransform, probe.m_transform, probe.m_inner, probe.m_outer, MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3::CreateZero()),
+                probe.m_hasValidTransform, false, probe.m_transform, probe.m_inner, probe.m_outer, MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3::CreateZero()),
                 MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3::CreateZero())).IsOk());
 
             EXPECT_TRUE(probe.SetTransform(TransformWithScale(1.5f)));
@@ -434,12 +518,12 @@ namespace UnitTest
             EXPECT_FALSE(probe.m_hasValidTransform);
             const Obb zeroObb = MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3::CreateZero());
             const ProbeFinite::Diagnosis skipped = ProbeFinite::DiagnoseProbeBounds(
-                probe.m_hasValidTransform, probe.m_transform, probe.m_inner, probe.m_outer, zeroObb, zeroObb);
+                probe.m_hasValidTransform, probe.m_isCollapsed, probe.m_transform, probe.m_inner, probe.m_outer, zeroObb, zeroObb);
             EXPECT_EQ(skipped.m_problem, ProbeFinite::Problem::NoValidTransform);
 
             EXPECT_TRUE(probe.SetTransform(Transform::CreateTranslation(Vector3(1, 2, 3))));
             EXPECT_TRUE(ProbeFinite::DiagnoseProbeBounds(
-                probe.m_hasValidTransform, probe.m_transform, probe.m_inner, probe.m_outer, zeroObb, zeroObb).IsOk());
+                probe.m_hasValidTransform, probe.m_isCollapsed, probe.m_transform, probe.m_inner, probe.m_outer, zeroObb, zeroObb).IsOk());
         }
 
         TEST(ProbeFiniteCheckTests, DiagnosisNamesThePartAndTheRawBits)
@@ -462,7 +546,7 @@ namespace UnitTest
 
             const Obb good = MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3(1, 1, 1));
             const Obb badObb = MakeObb(Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3(1, 1, nan));
-            diagnosis = ProbeFinite::DiagnoseProbeBounds(true, Transform::CreateIdentity(), Vector3(1, 1, 1), Vector3(2, 2, 2), good, badObb);
+            diagnosis = ProbeFinite::DiagnoseProbeBounds(true, false, Transform::CreateIdentity(), Vector3(1, 1, 1), Vector3(2, 2, 2), good, badObb);
             EXPECT_EQ(diagnosis.m_problem, ProbeFinite::Problem::OuterObb);
             EXPECT_EQ(diagnosis.m_index, 2u);
             EXPECT_EQ(diagnosis.m_bits, 0x7FC00000u);

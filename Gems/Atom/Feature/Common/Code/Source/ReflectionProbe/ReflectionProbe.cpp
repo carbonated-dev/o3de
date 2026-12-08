@@ -146,11 +146,10 @@ namespace AZ
                 static_cast<unsigned long long>(occurrence));
         }
 
-        void ReflectionProbe::LogSkipped(const char* callerName) const
+        void ReflectionProbe::LogSkipped(LogKind kind, const char* callerName) const
         {
             const ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseProbeBounds(
-                m_hasValidTransform, m_transform, m_innerExtents, m_outerExtents, m_innerObbWs, m_outerObbWs);
-            const LogKind kind = (callerName != nullptr && callerName[0] == 'S') ? LogKindSimulateSkip : LogKindFindSkip;
+                m_hasValidTransform, m_isCollapsed, m_transform, m_innerExtents, m_outerExtents, m_innerObbWs, m_outerObbWs);
             LogProblem(
                 kind,
                 callerName != nullptr ? callerName : "ReflectionProbe",
@@ -161,16 +160,17 @@ namespace AZ
 
         void ReflectionProbe::Simulate(uint32_t probeIndex)
         {
+            // Runs before the skip below, so an in-flight bake keeps its exposure handling even while the probe is skipped.
+            CubeMapRenderer::Update();
 #if defined(CARBONATED)
             if (!HasFiniteBounds())
             {
-                LogSkipped("Simulate");
+                LogSkipped(LogKindSimulateSkip, "Simulate");
                 // RemoveEntry is a no-op when the probe was never registered.
                 m_scene->GetCullingScene()->UnregisterCullable(m_cullable);
                 return;
             }
 #endif
-            CubeMapRenderer::Update();
 
             // track if we need to update culling based on changes to the draw packets or Srg
             bool updateCulling = false;
@@ -270,14 +270,15 @@ namespace AZ
         bool ReflectionProbe::SetTransform(const AZ::Transform& transform)
         {
 #if defined(CARBONATED)
-            // Validate everything and compute the new scaled extents into locals first. Nothing is written unless all of it is OK, so
-            // a rejected write leaves the probe as it was. The extents are rescaled from their unscaled bases (no division by the
-            // previous scale), and a new scale <= 1e-4 (zero, denormal, negative) is rejected, so no stored value can become 0 or Inf.
-            Vector3 newOuterExtents = Vector3::CreateZero();
-            Vector3 newInnerExtents = Vector3::CreateZero();
-            const ProbeFinite::Diagnosis diagnosis = ProbeFinite::ComputeTransformWrite(
-                transform, m_outerExtentsBase, m_innerExtentsBase, newOuterExtents, newInnerExtents);
-            if (!diagnosis.IsOk())
+            // Validate everything and compute the new scaled extents into locals first (PlanTransformWrite). Nothing is written on a
+            // rejection, so the probe stays as it was. The extents are rescaled from their unscaled bases (no division by the
+            // previous scale), so no stored value can become 0 or Inf.
+            // A finite scale <= 1e-4 (0, denormal, tiny, negative) with a valid translation and rotation is a collapse, not a
+            // rejection: scaling to 0 used to make the probe disappear, so the probe is disabled (skipped by Simulate and
+            // FindReflectionProbes) at its new position until a valid scale comes back.
+            const ProbeFinite::TransformWritePlan plan =
+                ProbeFinite::PlanTransformWrite(transform, m_transform.GetUniformScale(), m_outerExtentsBase, m_innerExtentsBase);
+            if (plan.m_outcome == ProbeFinite::TransformWriteOutcome::Reject)
             {
                 LogProblem(
                     LogKindRejectedWrite,
@@ -286,13 +287,26 @@ namespace AZ
                         ? "rejected the new transform and kept the previous one"
                         : "rejected its first transform; the probe is kept with the default transform and zero extents, and skipped until a "
                           "valid transform is set",
-                    diagnosis);
+                    plan.m_diagnosis);
                 return false;
+            }
+            const bool collapse = plan.m_outcome == ProbeFinite::TransformWriteOutcome::Collapse;
+            if (collapse)
+            {
+                LogProblem(
+                    LogKindRejectedWrite,
+                    "SetTransform",
+                    "collapsed (scale <= 1e-4): applied the position and rotation, kept the last valid scale, and disabled the probe "
+                    "until a valid scale is set",
+                    plan.m_diagnosis);
             }
 
             // store new transform
-            m_transform = transform;
+            m_transform = plan.m_transform;
             m_hasValidTransform = true;
+            m_isCollapsed = collapse;
+            const Vector3 newOuterExtents = plan.m_outerExtents;
+            const Vector3 newInnerExtents = plan.m_innerExtents;
 
             // avoid scaling the visualization sphere
             AZ::Transform visualizationTransform = m_transform;
@@ -380,7 +394,8 @@ namespace AZ
         bool ReflectionProbe::HasFiniteBounds() const
         {
 #if defined(CARBONATED)
-            return ProbeFinite::DiagnoseProbeBounds(m_hasValidTransform, m_transform, m_innerExtents, m_outerExtents, m_innerObbWs, m_outerObbWs)
+            return ProbeFinite::DiagnoseProbeBounds(
+                       m_hasValidTransform, m_isCollapsed, m_transform, m_innerExtents, m_outerExtents, m_innerObbWs, m_outerObbWs)
                 .IsOk();
 #else
             return true;
@@ -396,6 +411,22 @@ namespace AZ
 
         void ReflectionProbe::Bake(RenderCubeMapCallback callback)
         {
+#if defined(CARBONATED)
+            // The bake isn't refused: the editor waits on the callback behind a progress dialog with no cancel button
+            // (EditorCubeMapRenderer), so a refusal would hang it. Log loudly instead, and say where the capture is taken.
+            if (!HasFiniteBounds())
+            {
+                const ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseProbeBounds(
+                    m_hasValidTransform, m_isCollapsed, m_transform, m_innerExtents, m_outerExtents, m_innerObbWs, m_outerObbWs);
+                LogProblem(
+                    LogKindBake,
+                    "Bake",
+                    m_hasValidTransform
+                        ? "is disabled (collapsed or invalid bounds); baking anyway at its current position"
+                        : "has no valid transform; baking at the default transform (world origin). Set a valid transform and bake again",
+                    diagnosis);
+            }
+#endif
             CubeMapRenderer::StartRender(callback, m_transform, m_bakeExposure);
         }
 

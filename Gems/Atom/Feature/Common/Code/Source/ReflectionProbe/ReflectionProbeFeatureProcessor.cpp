@@ -543,7 +543,7 @@ namespace AZ
                                     // HasFiniteBounds covers the transform, the extents and both OBBs.
                                     if (!reflectionProbe->HasFiniteBounds())
                                     {
-                                        reflectionProbe->LogSkipped("FindReflectionProbes");
+                                        reflectionProbe->LogSkipped(ReflectionProbe::LogKindFindSkip, "FindReflectionProbes");
                                         continue;
                                     }
 #endif
