@@ -19,6 +19,10 @@
 #include <AzCore/Math/Sphere.h>
 #include <Decals/DecalTextureArray.h>
 #include <Decals/AsyncLoadTracker.h>
+#if defined(CARBONATED)
+#include <Decals/DecalDataValidation.h>
+#include <AzCore/std/parallel/atomic.h>
+#endif
 
 namespace AZ
 {
@@ -149,12 +153,28 @@ namespace AZ
             void UpdateBounds(const DecalHandle handle);
 #if defined(CARBONATED)
             void LogDecalDebugInfo(const AZStd::string& text, const DecalLocation& decalLocation) const;
-            // A helper function to check if the vector contains NaN or not. NaN can cause issues for GPU culling and sorting.
+            // Returns false if any component is NaN, Inf, or has a magnitude >= 2^62. NaN/Inf break GPU culling and the CPU sort.
+            // "x == x" and isnan/isfinite fold to "always valid" under -ffast-math (Android), so the components are stored to memory
+            // and checked as integers instead (see DecalDataValidation.h).
             bool IsVectorValid(const AZ::Vector3& vec) const
             {
-                // IEEE 754: NaN is the only value that does not equal itself.
-                return (vec.GetX() == vec.GetX()) && (vec.GetY() == vec.GetY()) && (vec.GetZ() == vec.GetZ());
+                float values[3] = { 0.0f, 0.0f, 0.0f };
+                vec.StoreToFloat3(values);
+                return DecalValidation::AreStoredFloatsUsable(values, 3);
             }
+            // Same check for an orientation.
+            bool IsQuaternionValid(const AZ::Quaternion& quat) const
+            {
+                float values[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                quat.StoreToFloat4(values);
+                return DecalValidation::AreStoredFloatsUsable(values, 4);
+            }
+            // Logs a rejected or repaired decal write: the first occurrence, then every 600th. Never silent, also in Release.
+            void LogDecalWriteProblem(const char* functionName, uint32_t handleIndex, const char* detail);
+            // Occurrence counters for the rate-limited logs.
+            AZStd::atomic<uint64_t> m_decalWriteProblemOccurrences{ 0 };
+            AZStd::atomic<uint64_t> m_cullSkipOccurrences{ 0 };
+            AZStd::atomic<uint64_t> m_staleIndexOccurrences{ 0 };
 #endif
 
             MultiIndexedDataVector<DecalData, AZ::Aabb> m_decalData;

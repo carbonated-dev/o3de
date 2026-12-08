@@ -25,6 +25,9 @@
 #include <AzCore/Math/ShapeIntersection.h>
 #include <AzCore/std/containers/span.h>
 #include <numeric>
+#if defined(CARBONATED)
+#include <Decals/DecalDataValidation.h>
+#endif
 
 //! If modified, ensure that r_maxVisibleDecals is equal to or lower than ENABLE_DECALS_CAP which is the limit set by the shader on GPU.
 AZ_CVAR(int, r_maxVisibleDecals, -1, nullptr, AZ::ConsoleFunctorFlags::DontReplicate, "Maximum number of visible decals to use when culling is not available. -1 means no limit");
@@ -39,6 +42,87 @@ namespace AZ
     {
         namespace
         {
+#if defined(CARBONATED)
+            //! Rate limit for the decal logs: log the first occurrence, then every 600th, so a bad decal that persists for many
+            //! frames can't flood the log, and a long-lived one still shows up again.
+            constexpr uint64_t DecalLogEveryNth = 600;
+
+            static bool ShouldLogOccurrence(uint64_t occurrence)
+            {
+                return occurrence == 1 || (occurrence % DecalLogEveryNth) == 0;
+            }
+
+            //! Logs what CullDecals dropped. AZ_Printf stays in Release, unlike AZ_Warning/AZ_Assert.
+            static void LogCullSkip(
+                const DecalValidation::CollectResult& collectResult,
+                const DecalData* pDecals,
+                size_t decalCount,
+                const float* pViewPosition,
+                uint64_t occurrence)
+            {
+                const char* viewNote = collectResult.m_viewPositionUsable
+                    ? ""
+                    : " The view position is non-finite or out of range, so the usable decals were kept in index order.";
+                if (pDecals != nullptr && collectResult.m_firstBadIndex < decalCount)
+                {
+                    const DecalData& firstBad = pDecals[collectResult.m_firstBadIndex];
+                    AZ_Printf(
+                        "DecalTextureArrayFeatureProcessor",
+                        "CullDecals skipped %u of %zu decals with a non-finite or out-of-range (|x| >= 2^62) position, half size or "
+                        "orientation (occurrence %llu, logging the first and every %lluth). First bad index %u: position (%g, %g, %g) "
+                        "bits (0x%08x, 0x%08x, 0x%08x), half size (%g, %g, %g) bits (0x%08x, 0x%08x, 0x%08x), quaternion (%g, %g, %g, %g) "
+                        "bits (0x%08x, 0x%08x, 0x%08x, 0x%08x); view position (%g, %g, %g).%s",
+                        collectResult.m_skippedCount,
+                        decalCount,
+                        static_cast<unsigned long long>(occurrence),
+                        static_cast<unsigned long long>(DecalLogEveryNth),
+                        collectResult.m_firstBadIndex,
+                        static_cast<double>(firstBad.m_position[0]),
+                        static_cast<double>(firstBad.m_position[1]),
+                        static_cast<double>(firstBad.m_position[2]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_position[0]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_position[1]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_position[2]),
+                        static_cast<double>(firstBad.m_halfSize[0]),
+                        static_cast<double>(firstBad.m_halfSize[1]),
+                        static_cast<double>(firstBad.m_halfSize[2]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_halfSize[0]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_halfSize[1]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_halfSize[2]),
+                        static_cast<double>(firstBad.m_quaternion[0]),
+                        static_cast<double>(firstBad.m_quaternion[1]),
+                        static_cast<double>(firstBad.m_quaternion[2]),
+                        static_cast<double>(firstBad.m_quaternion[3]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_quaternion[0]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_quaternion[1]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_quaternion[2]),
+                        DecalValidation::LoadFloatBitsOpaque(&firstBad.m_quaternion[3]),
+                        static_cast<double>(pViewPosition[0]),
+                        static_cast<double>(pViewPosition[1]),
+                        static_cast<double>(pViewPosition[2]),
+                        viewNote);
+                }
+                else
+                {
+                    AZ_Printf(
+                        "DecalTextureArrayFeatureProcessor",
+                        "CullDecals: view position (%g, %g, %g) is unusable for %zu decals (occurrence %llu, logging the first and every "
+                        "%lluth).%s",
+                        static_cast<double>(pViewPosition[0]),
+                        static_cast<double>(pViewPosition[1]),
+                        static_cast<double>(pViewPosition[2]),
+                        decalCount,
+                        static_cast<unsigned long long>(occurrence),
+                        static_cast<unsigned long long>(DecalLogEveryNth),
+                        viewNote);
+                }
+#if defined(AZ_DEBUG_BUILD)
+                // Dev-only: stop once in a debugger on the first bad frame. Release and profile builds rely on the log above.
+                AZ_Assert(occurrence != 1, "CullDecals dropped decals with invalid data. See the DecalTextureArrayFeatureProcessor log.");
+#endif
+            }
+#endif
+
             static AZ::RHI::Size GetTextureSizeFromMaterialAsset(AZ::RPI::MaterialAsset* materialAsset)
             {
                 for (const auto& elem : materialAsset->GetPropertyValues())
@@ -101,6 +185,10 @@ namespace AZ
             DisableSceneNotification();
             AZ::Data::AssetBus::MultiHandler::BusDisconnect();
 
+#if defined(CARBONATED)
+            // CullDecals reads m_decalData under the shared lock, so clearing it (and the buffers) takes the write lock.
+            AZStd::unique_lock<AZStd::shared_mutex> writeLock(m_decalDataMutex);
+#endif
             m_decalData.Clear();
             m_decalBufferHandler.Release();
             for (auto& handler : m_visibleDecalBufferHandlers)
@@ -187,6 +275,14 @@ namespace AZ
             // Lock once for the entire cloning process.
             AZStd::unique_lock<AZStd::shared_mutex> writeLock(m_decalDataMutex);
 
+            // AZ_Assert above compiles out in Release, where an invalid source would read m_decalData out of range. Log and
+            // return a null handle instead, which callers already handle (it's what AcquireDecal returns when full).
+            if (!sourceDecal.IsValid())
+            {
+                LogDecalWriteProblem("CloneDecal", sourceDecal.GetIndex(), "rejected: invalid source handle, returning a null handle");
+                return DecalHandle(DecalHandle::NullIndex);
+            }
+
             // Call the internal version that DOES NOT lock, preventing a deadlock.
             const DecalHandle decal = AcquireDecalInternal();
 #else
@@ -198,6 +294,15 @@ namespace AZ
                 m_decalData.GetData<0>(decal.GetIndex()) = m_decalData.GetData<0>(sourceDecal.GetIndex());
 
 #if defined(CARBONATED)
+                if (!DecalValidation::IsDecalTransformUsable(m_decalData.GetData<0>(decal.GetIndex())))
+                {
+                    // Keep the clone (callers expect a handle) but say so: CullDecals skips it until a valid transform is set.
+                    LogDecalWriteProblem(
+                        "CloneDecal",
+                        decal.GetIndex(),
+                        "source decal has a non-finite or out-of-range transform; the clone is skipped by culling until it gets a valid one");
+                }
+
                 const auto materialAsset = GetMaterialUsedByDecal(sourceDecal);
                 if (materialAsset.IsValid())
                 {
@@ -274,7 +379,30 @@ namespace AZ
 #endif
             if (handle.IsValid())
             {
+#if defined(CARBONATED)
+                DecalData& target = m_decalData.GetData<0>(handle.GetIndex());
+                if (DecalValidation::IsDecalTransformUsable(data))
+                {
+                    target = data;
+                }
+                else
+                {
+                    // Fallback: apply everything else, keep the previous (valid) position, half size and orientation.
+                    const AZStd::array<float, 3> previousPosition = target.m_position;
+                    const AZStd::array<float, 3> previousHalfSize = target.m_halfSize;
+                    const AZStd::array<float, 4> previousQuaternion = target.m_quaternion;
+                    target = data;
+                    target.m_position = previousPosition;
+                    target.m_halfSize = previousHalfSize;
+                    target.m_quaternion = previousQuaternion;
+                    LogDecalWriteProblem(
+                        "SetDecalData",
+                        handle.GetIndex(),
+                        "non-finite or out-of-range position, half size or orientation; kept the previous transform, applied the other fields");
+                }
+#else
                 m_decalData.GetData<0>(handle.GetIndex()) = data;
+#endif
                 m_deviceBufferNeedsUpdate = true;
             }
             else
@@ -304,7 +432,7 @@ namespace AZ
 #if defined(CARBONATED)
                 if (!IsVectorValid(position))
                 {
-                    AZ_Warning("DecalTextureArrayFeatureProcessor", false, "SetDecalPosition rejected: NaN detected in position for handle %u.", handle.GetIndex());
+                    LogDecalWriteProblem("SetDecalPosition", handle.GetIndex(), "rejected: non-finite or out-of-range position, kept the previous one");
                     return;
                 }
 #endif
@@ -325,6 +453,12 @@ namespace AZ
             {
 #if defined(CARBONATED)
                 AZStd::unique_lock<AZStd::shared_mutex> writeLock(m_decalDataMutex);
+                if (!IsQuaternionValid(orientation))
+                {
+                    LogDecalWriteProblem(
+                        "SetDecalOrientation", handle.GetIndex(), "rejected: non-finite or out-of-range orientation, kept the previous one");
+                    return;
+                }
 #endif
                 orientation.StoreToFloat4(m_decalData.GetData<0>(handle.GetIndex()).m_quaternion.data());
                 m_deviceBufferNeedsUpdate = true;
@@ -375,6 +509,14 @@ namespace AZ
 #endif
             if (handle.IsValid())
             {
+#if defined(CARBONATED)
+                if (!IsVectorValid(halfSize))
+                {
+                    LogDecalWriteProblem(
+                        "SetDecalHalfSize", handle.GetIndex(), "rejected: non-finite or out-of-range half size, kept the previous one");
+                    return;
+                }
+#endif
                 halfSize.StoreToFloat3(m_decalData.GetData<0>(handle.GetIndex()).m_halfSize.data());
                 UpdateBounds(handle);
                 m_deviceBufferNeedsUpdate = true;
@@ -453,13 +595,28 @@ namespace AZ
             {
 #if defined(CARBONATED)
                 // We don't lock SetDecalTransform, the other SetDecal functions used will handle their own locks.
-                if (!IsVectorValid(world.GetTranslation()))
+                // Validate all three parts first and write nothing if any is bad, so the decal never ends up with a mix of the
+                // previous and the new transform.
+                const AZ::Vector3 newHalfSize = nonUniformScale * world.GetUniformScale();
+                const bool translationValid = IsVectorValid(world.GetTranslation());
+                const bool halfSizeValid = IsVectorValid(newHalfSize);
+                const bool rotationValid = IsQuaternionValid(world.GetRotation());
+                if (!translationValid || !halfSizeValid || !rotationValid)
                 {
-                    AZ_Error("DecalTextureArrayFeatureProcessor", false, "SetDecalTransform rejected: NaN detected in world translation for handle %u.", handle.GetIndex());
+                    LogDecalWriteProblem(
+                        "SetDecalTransform",
+                        handle.GetIndex(),
+                        !translationValid ? "rejected: non-finite or out-of-range world translation, kept the previous transform"
+                            : !halfSizeValid ? "rejected: non-finite or out-of-range half size (scale), kept the previous transform"
+                                             : "rejected: non-finite or out-of-range rotation, kept the previous transform");
                     return;
                 }
 #endif
+#if defined(CARBONATED)
+                SetDecalHalfSize(handle, newHalfSize);
+#else
                 SetDecalHalfSize(handle, nonUniformScale * world.GetUniformScale());
+#endif
                 SetDecalPosition(handle, world.GetTranslation());
                 SetDecalOrientation(handle, world.GetRotation());
 
@@ -723,46 +880,37 @@ namespace AZ
             const auto& dataVector = m_decalData.GetDataVector<0>();
             size_t numVisibleDecals =
                 r_maxVisibleDecals < 0 ? dataVector.size() : AZStd::min(dataVector.size(), static_cast<size_t>(r_maxVisibleDecals));
+#if defined(CARBONATED)
+            // Sort always due to the render pipeline can have its own limit for visible decals. And that limit can be much less than
+            // numVisibleDecals.
+            //
+            // Decals with a non-finite or out-of-range position, half size or orientation are dropped before the sort: their stored
+            // floats are checked as integers, which -ffast-math can't fold (see DecalDataValidation.h). Every key that reaches the
+            // comparator is then finite, so the sort is a strict weak order and can't run past the range. Valid decals keep the
+            // same nearest-first order; ties now break by index.
+            AZStd::vector<uint32_t> sortedDecals;
+            {
+                float viewPosition[3] = { 0.0f, 0.0f, 0.0f };
+                view->GetViewToWorldMatrix().GetTranslation().StoreToFloat3(viewPosition);
+
+                AZStd::vector<DecalValidation::SortEntry> sortEntries;
+                const DecalValidation::CollectResult collectResult = DecalValidation::CollectUsableDecalsNearestFirst(
+                    dataVector.data(), dataVector.size(), viewPosition, sortEntries, sortedDecals);
+
+                if (collectResult.m_skippedCount > 0 || !collectResult.m_viewPositionUsable)
+                {
+                    const uint64_t occurrence = ++m_cullSkipOccurrences;
+                    if (ShouldLogOccurrence(occurrence))
+                    {
+                        LogCullSkip(collectResult, dataVector.data(), dataVector.size(), viewPosition, occurrence);
+                    }
+                }
+            }
+#else
             AZStd::vector<uint32_t> sortedDecals(dataVector.size());
             // Initialize with all the decals indices
             std::iota(sortedDecals.begin(), sortedDecals.end(), 0);
 
-#if defined(CARBONATED)
-            // Sort always due to the render pipeline can have its own limit for visible decals. And that limit can be much less than
-            // numVisibleDecals.
-            {
-                AZ::Vector3 viewPos = view->GetViewToWorldMatrix().GetTranslation();
-                AZStd::sort(
-                    sortedDecals.begin(),
-                    sortedDecals.end(),
-                    [&dataVector, &viewPos](uint32_t lhs, uint32_t rhs)
-                    {
-                        // It's possible that d1 or d2 could be NaN if the decal position data is invalid. We need to handle this case to
-                        // avoid undefined behavior in sorting and potential crashes. In this implementation, we will treat NaN values as
-                        // greater than any valid number, which effectively pushes decals with invalid positions to the end of the sorted
-                        // list.
-                        float d1 = (AZ::Vector3::CreateFromFloat3(dataVector[lhs].m_position.data()) - viewPos).GetLengthSq();
-                        float d2 = (AZ::Vector3::CreateFromFloat3(dataVector[rhs].m_position.data()) - viewPos).GetLengthSq();
-
-                        // The check: NaN is not equal to itself. IEEE 754 floating point standard defines that any comparison with NaN
-                        // should return false, except for != which returns true. So this is a common way to check for NaN values.
-                        bool d1Invalid = (d1 != d1);
-                        bool d2Invalid = (d2 != d2);
-
-                        if (d1Invalid || d2Invalid)
-                        {
-                            // Log the error using standard O3DE logging
-                            AZ_Printf("DecalTextureArrayFeatureProcessor", "Decal Math Error: NaN detected! Indices: %u, %u", lhs, rhs);
-
-                            // Strict Weak Ordering requires a consistent result.
-                            // This pushes invalid entries to the back.
-                            return d1Invalid < d2Invalid;
-                        }
-
-                        return d1 < d2;
-                    });
-            }
-#else
             // Only sort if we are going to limit the number of visible decals
             if (numVisibleDecals < dataVector.size())
             {
@@ -782,9 +930,28 @@ namespace AZ
             const AZ::Frustum viewFrustum = AZ::Frustum::CreateFromMatrixColumnMajor(view->GetWorldToClipMatrix());
             AZStd::vector<uint32_t> visibilityBuffer;
             visibilityBuffer.reserve(numVisibleDecals);
+#if defined(CARBONATED)
+            const uint32_t gpuDecalCount = m_decalBufferHandler.GetElementCount();
+            uint32_t staleIndexCount = 0;
+            uint32_t firstStaleIndex = DecalValidation::NoIndex;
+#endif
             for (uint32_t i = 0; i < sortedDecals.size() && visibilityBuffer.size() < numVisibleDecals; ++i)
             {
                 uint32_t dataIndex = sortedDecals[i];
+#if defined(CARBONATED)
+                // The GPU decal buffer was uploaded in Simulate with GetElementCount() entries, and Decals.azsli indexes m_decals
+                // with this index unchecked. A decal acquired after that upload has an index the GPU buffer doesn't hold yet: skip
+                // it this frame (Simulate uploads it next frame) instead of handing the shader an out-of-range index.
+                if (dataIndex >= gpuDecalCount)
+                {
+                    if (firstStaleIndex == DecalValidation::NoIndex)
+                    {
+                        firstStaleIndex = dataIndex;
+                    }
+                    ++staleIndexCount;
+                    continue;
+                }
+#endif
                 const auto& decalData = dataVector[dataIndex];
 
 #if defined(CARBONATED) && defined(CARBONATED_DECAL_VISTOGGLE)
@@ -806,6 +973,26 @@ namespace AZ
                 }
             }
 
+#if defined(CARBONATED)
+            if (staleIndexCount > 0)
+            {
+                const uint64_t occurrence = ++m_staleIndexOccurrences;
+                if (ShouldLogOccurrence(occurrence))
+                {
+                    AZ_Printf(
+                        "DecalTextureArrayFeatureProcessor",
+                        "CullDecals skipped %u decals whose index is not in the GPU decal buffer yet (first index %u, GPU decal count %u, "
+                        "CPU decal count %zu; occurrence %llu, logging the first and every %lluth). They are uploaded on the next Simulate.",
+                        staleIndexCount,
+                        firstStaleIndex,
+                        gpuDecalCount,
+                        dataVector.size(),
+                        static_cast<unsigned long long>(occurrence),
+                        static_cast<unsigned long long>(DecalLogEveryNth));
+                }
+            }
+#endif
+
             // Create the appropriate buffer handlers for the visibility data
             Render::LightCommon::UpdateVisibleBuffers(
                 "DecalVisibilityBuffer",
@@ -819,6 +1006,24 @@ namespace AZ
             bufferHandler.UpdateBuffer(visibilityBuffer);
             bufferHandler.UpdateSrg(view->GetShaderResourceGroup().get());
         }
+
+#if defined(CARBONATED)
+        void DecalTextureArrayFeatureProcessor::LogDecalWriteProblem(const char* functionName, uint32_t handleIndex, const char* detail)
+        {
+            const uint64_t occurrence = ++m_decalWriteProblemOccurrences;
+            if (ShouldLogOccurrence(occurrence))
+            {
+                AZ_Printf(
+                    "DecalTextureArrayFeatureProcessor",
+                    "%s: %s (handle %u; occurrence %llu, logging the first and every %lluth).",
+                    functionName,
+                    detail,
+                    handleIndex,
+                    static_cast<unsigned long long>(occurrence),
+                    static_cast<unsigned long long>(DecalLogEveryNth));
+            }
+        }
+#endif
 
         AZ::Data::AssetId DecalTextureArrayFeatureProcessor::GetMaterialUsedByDecal(const DecalHandle handle) const
         {
