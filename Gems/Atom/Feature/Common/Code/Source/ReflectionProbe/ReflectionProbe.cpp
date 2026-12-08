@@ -7,6 +7,9 @@
  */
 
 #include <ReflectionProbe/ReflectionProbe.h>
+#include <ReflectionProbe/ProbeVolumeSort.h>
+#include <ReflectionProbe/ProbeFiniteCheck.h>
+#include <AzCore/std/parallel/atomic.h>
 #include <ReflectionProbe/ReflectionProbeFeatureProcessor.h>
 #include <Atom/RHI/RHISystemInterface.h>
 #include <Atom/RPI.Public/Pass/Pass.h>
@@ -73,6 +76,13 @@ namespace AZ
 
             m_meshFeatureProcessor->SetExcludeFromReflectionCubeMaps(m_visualizationMeshHandle, true);
             m_meshFeatureProcessor->SetTransform(m_visualizationMeshHandle, AZ::Transform::CreateIdentity());
+#if defined(CARBONATED)
+            // Default Obb members are uninitialized. A later finite check must not read them.
+            const Obb emptyObb = Obb::CreateFromPositionRotationAndHalfLengths(
+                Vector3::CreateZero(), Quaternion::CreateIdentity(), Vector3::CreateZero());
+            m_outerObbWs = emptyObb;
+            m_innerObbWs = emptyObb;
+#endif
 
             // We have to pre-load this asset before creating a material instance because the InstanceDatabase will attempt a blocking load which could deadlock,
             // particularly when slices are involved.
@@ -112,9 +122,55 @@ namespace AZ
             m_cullable.SetDebugName(AZ::Name("ReflectionProbe Volume"));
         }
 
+#if defined(CARBONATED)
+        // AZ_Warning/AZ_Error compile out in Release, so a rejected write or a skipped probe would be silent there. AZ_Printf stays.
+        // Logs the first occurrence per probe and kind, then every 600th, with the probe UUID, the failing part and the raw bits of
+        // the first bad float.
+        void ReflectionProbe::LogProblem(LogKind kind, const char* functionName, const char* message, const ProbeFinite::Diagnosis& diagnosis) const
+        {
+            const uint64_t occurrence = ++m_logOccurrences[kind];
+            if (!ProbeFinite::ShouldLogOccurrence(occurrence))
+            {
+                return;
+            }
+            AZ_Printf(
+                "ReflectionProbe",
+                "%s: probe %s %s. Failing part: %s, float index %u, raw bits 0x%08x (occurrence %llu of this log for this probe, logging "
+                "the first and every 600th).",
+                functionName,
+                m_uuid.ToFixedString().c_str(),
+                message,
+                ProbeFinite::GetProblemName(diagnosis.m_problem),
+                diagnosis.m_index,
+                diagnosis.m_bits,
+                static_cast<unsigned long long>(occurrence));
+        }
+
+        void ReflectionProbe::LogSkipped(LogKind kind, const char* callerName) const
+        {
+            const ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseProbeBounds(
+                m_hasValidTransform, m_isCollapsed, m_transform, m_innerExtents, m_outerExtents, m_innerObbWs, m_outerObbWs);
+            LogProblem(
+                kind,
+                callerName != nullptr ? callerName : "ReflectionProbe",
+                "is skipped (not simulated, not returned for mesh binding) until its transform, extents and bounds are valid",
+                diagnosis);
+        }
+#endif
+
         void ReflectionProbe::Simulate(uint32_t probeIndex)
         {
+            // Runs before the skip below, so an in-flight bake keeps its exposure handling even while the probe is skipped.
             CubeMapRenderer::Update();
+#if defined(CARBONATED)
+            if (!HasFiniteBounds())
+            {
+                LogSkipped(LogKindSimulateSkip, "Simulate");
+                // RemoveEntry is a no-op when the probe was never registered.
+                m_scene->GetCullingScene()->UnregisterCullable(m_cullable);
+                return;
+            }
+#endif
 
             // track if we need to update culling based on changes to the draw packets or Srg
             bool updateCulling = false;
@@ -211,10 +267,57 @@ namespace AZ
             CubeMapRenderer::CheckAndRemovePipeline();
         }
 
-        void ReflectionProbe::SetTransform(const AZ::Transform& transform)
+        bool ReflectionProbe::SetTransform(const AZ::Transform& transform)
         {
+#if defined(CARBONATED)
+            // Validate everything and compute the new scaled extents into locals first (PlanTransformWrite). Nothing is written on a
+            // rejection, so the probe stays as it was. The extents are rescaled from their unscaled bases (no division by the
+            // previous scale), so no stored value can become 0 or Inf.
+            // A finite scale <= 1e-4 (0, denormal, tiny, negative) with a valid translation and rotation is a collapse, not a
+            // rejection: scaling to 0 used to make the probe disappear, so the probe is disabled (skipped by Simulate and
+            // FindReflectionProbes) at its new position until a valid scale comes back.
+            const ProbeFinite::TransformWritePlan plan =
+                ProbeFinite::PlanTransformWrite(transform, m_transform.GetUniformScale(), m_outerExtentsBase, m_innerExtentsBase);
+            if (plan.m_outcome == ProbeFinite::TransformWriteOutcome::Reject)
+            {
+                LogProblem(
+                    LogKindRejectedWrite,
+                    "SetTransform",
+                    m_hasValidTransform
+                        ? "rejected the new transform and kept the previous one"
+                        : "rejected its first transform; the probe is kept with the default transform and zero extents, and skipped until a "
+                          "valid transform is set",
+                    plan.m_diagnosis);
+                return false;
+            }
+            const bool collapse = plan.m_outcome == ProbeFinite::TransformWriteOutcome::Collapse;
+            if (collapse)
+            {
+                LogProblem(
+                    LogKindRejectedWrite,
+                    "SetTransform",
+                    "collapsed (scale <= 1e-4): applied the position and rotation, kept the last valid scale, and disabled the probe "
+                    "until a valid scale is set",
+                    plan.m_diagnosis);
+            }
+
+            // store new transform
+            m_transform = plan.m_transform;
+            m_hasValidTransform = true;
+            m_isCollapsed = collapse;
+            const Vector3 newOuterExtents = plan.m_outerExtents;
+            const Vector3 newInnerExtents = plan.m_innerExtents;
+
+            // avoid scaling the visualization sphere
+            AZ::Transform visualizationTransform = m_transform;
+            visualizationTransform.ExtractUniformScale();
+            m_meshFeatureProcessor->SetTransform(m_visualizationMeshHandle, visualizationTransform);
+
+            m_outerExtents = newOuterExtents;
+            m_innerExtents = newInnerExtents;
+#else
             // retrieve previous scale and revert the scale on the inner/outer extents
-            float previousScale = m_transform.GetUniformScale();
+            const float previousScale = m_transform.GetUniformScale();
             m_outerExtents /= previousScale;
             m_innerExtents /= previousScale;
 
@@ -229,24 +332,74 @@ namespace AZ
             // update the inner/outer extents with the new scale
             m_outerExtents *= m_transform.GetUniformScale();
             m_innerExtents *= m_transform.GetUniformScale();
+#endif
 
             m_outerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_outerExtents / 2.0f);
             m_innerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_innerExtents / 2.0f);
             m_updateSrg = true;
+            return true;
         }
 
-        void ReflectionProbe::SetOuterExtents(const AZ::Vector3& outerExtents)
+        bool ReflectionProbe::SetOuterExtents(const AZ::Vector3& outerExtents)
         {
+#if defined(CARBONATED)
+            // Validate the input and the scaled result before committing either.
+            Vector3 newOuterExtents = Vector3::CreateZero();
+            const float scale = m_transform.GetUniformScale();
+            ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseTransform(m_transform);
+            if (diagnosis.IsOk())
+            {
+                diagnosis = ProbeFinite::ScaleExtents(outerExtents, scale, ProbeFinite::Problem::OuterExtents, newOuterExtents);
+            }
+            if (!diagnosis.IsOk())
+            {
+                LogProblem(LogKindRejectedWrite, "SetOuterExtents", "rejected the new extents and kept the previous ones", diagnosis);
+                return false;
+            }
+            m_outerExtentsBase = outerExtents;
+            m_outerExtents = newOuterExtents;
+#else
             m_outerExtents = outerExtents * m_transform.GetUniformScale();
+#endif
             m_outerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_outerExtents / 2.0f);
             m_updateSrg = true;
+            return true;
         }
 
-        void ReflectionProbe::SetInnerExtents(const AZ::Vector3& innerExtents)
+        bool ReflectionProbe::SetInnerExtents(const AZ::Vector3& innerExtents)
         {
+#if defined(CARBONATED)
+            Vector3 newInnerExtents = Vector3::CreateZero();
+            const float scale = m_transform.GetUniformScale();
+            ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseTransform(m_transform);
+            if (diagnosis.IsOk())
+            {
+                diagnosis = ProbeFinite::ScaleExtents(innerExtents, scale, ProbeFinite::Problem::InnerExtents, newInnerExtents);
+            }
+            if (!diagnosis.IsOk())
+            {
+                LogProblem(LogKindRejectedWrite, "SetInnerExtents", "rejected the new extents and kept the previous ones", diagnosis);
+                return false;
+            }
+            m_innerExtentsBase = innerExtents;
+            m_innerExtents = newInnerExtents;
+#else
             m_innerExtents = innerExtents * m_transform.GetUniformScale();
+#endif
             m_innerObbWs = Obb::CreateFromPositionRotationAndHalfLengths(m_transform.GetTranslation(), m_transform.GetRotation(), m_innerExtents / 2.0f);
             m_updateSrg = true;
+            return true;
+        }
+
+        bool ReflectionProbe::HasFiniteBounds() const
+        {
+#if defined(CARBONATED)
+            return ProbeFinite::DiagnoseProbeBounds(
+                       m_hasValidTransform, m_isCollapsed, m_transform, m_innerExtents, m_outerExtents, m_innerObbWs, m_outerObbWs)
+                .IsOk();
+#else
+            return true;
+#endif
         }
 
         void ReflectionProbe::SetCubeMapImage(const Data::Instance<RPI::Image>& cubeMapImage, const AZStd::string& relativePath)
@@ -258,6 +411,22 @@ namespace AZ
 
         void ReflectionProbe::Bake(RenderCubeMapCallback callback)
         {
+#if defined(CARBONATED)
+            // The bake isn't refused: the editor waits on the callback behind a progress dialog with no cancel button
+            // (EditorCubeMapRenderer), so a refusal would hang it. Log loudly instead, and say where the capture is taken.
+            if (!HasFiniteBounds())
+            {
+                const ProbeFinite::Diagnosis diagnosis = ProbeFinite::DiagnoseProbeBounds(
+                    m_hasValidTransform, m_isCollapsed, m_transform, m_innerExtents, m_outerExtents, m_innerObbWs, m_outerObbWs);
+                LogProblem(
+                    LogKindBake,
+                    "Bake",
+                    m_hasValidTransform
+                        ? "is disabled (collapsed or invalid bounds); baking anyway at its current position"
+                        : "has no valid transform; baking at the default transform (world origin). Set a valid transform and bake again",
+                    diagnosis);
+            }
+#endif
             CubeMapRenderer::StartRender(callback, m_transform, m_bakeExposure);
         }
 

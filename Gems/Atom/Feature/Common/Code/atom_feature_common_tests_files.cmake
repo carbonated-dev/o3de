@@ -17,4 +17,6 @@ set(FILES
     Tests/SparseVectorTests.cpp
     Tests/SkinnedMesh/SkinnedMeshDispatchItemTests.cpp
     Tests/Decals/DecalTextureArrayTests.cpp
+    Tests/ReflectionProbe/ProbeVolumeSortTests.cpp
+    Tests/ReflectionProbe/ProbeFiniteCheckTests.cpp
 )

@@ -9,6 +9,10 @@
 #pragma once
 
 #include <AzCore/Math/Transform.h>
+#if defined(CARBONATED)
+#include <AzCore/std/parallel/atomic.h>
+#include <ReflectionProbe/ProbeFiniteCheck.h>
+#endif
 #include <Atom/Feature/RenderCommon.h>
 #include <Atom/Feature/Mesh/MeshFeatureProcessorInterface.h>
 #include <Atom/RPI.Public/Base.h>
@@ -78,13 +82,17 @@ namespace AZ
 
             const Vector3& GetPosition() const { return m_transform.GetTranslation(); }
             const AZ::Transform& GetTransform() const { return m_transform; }
-            void SetTransform(const AZ::Transform& transform);
+            bool SetTransform(const AZ::Transform& transform);
 
             const AZ::Vector3& GetOuterExtents() const { return m_outerExtents; }
-            void SetOuterExtents(const AZ::Vector3& outerExtents);
+            bool SetOuterExtents(const AZ::Vector3& outerExtents);
 
             const AZ::Vector3& GetInnerExtents() const { return m_innerExtents; }
-            void SetInnerExtents(const AZ::Vector3& innerExtents);
+            bool SetInnerExtents(const AZ::Vector3& innerExtents);
+
+            // Transform, extents, and both world OBBs are finite. Used to keep a NaN probe
+            // out of Simulate and out of the mesh-binding list.
+            bool HasFiniteBounds() const;
 
             const Obb& GetOuterObbWs() const { return m_outerObbWs; }
             const Obb& GetInnerObbWs() const { return m_innerObbWs; }
@@ -98,6 +106,22 @@ namespace AZ
             void SetUseParallaxCorrection(bool useParallaxCorrection) { m_useParallaxCorrection = useParallaxCorrection; }
 
             const AZ::Uuid& GetUuid() const { return m_uuid; }
+
+#if defined(CARBONATED)
+            // Per-probe log counters (first occurrence, then every 600th), one per kind of log.
+            enum LogKind : uint32_t
+            {
+                LogKindRejectedWrite,
+                LogKindSimulateSkip,
+                LogKindFindSkip,
+                LogKindBake,
+                LogKindCount
+            };
+
+            // Logs (rate limited, per probe and kind, also in Release) that this probe is skipped, with its UUID, the failing
+            // part and the raw bits of the first bad float.
+            void LogSkipped(LogKind kind, const char* callerName) const;
+#endif
 
             // initiates the reflection probe bake and invokes the callback when the cubemap is finished rendering
             void Bake(RenderCubeMapCallback callback);
@@ -141,6 +165,21 @@ namespace AZ
             // extents of the probe volume
             AZ::Vector3 m_outerExtents = AZ::Vector3(0.0f, 0.0f, 0.0f);
             AZ::Vector3 m_innerExtents = AZ::Vector3(0.0f, 0.0f, 0.0f);
+#if defined(CARBONATED)
+            // The extents as set by the user, before the transform scale. m_outerExtents / m_innerExtents (above) are always
+            // base * scale, recomputed from these on every SetTransform instead of dividing by the previous scale, so a probe
+            // can't get stuck on a zero or tiny previous scale.
+            AZ::Vector3 m_outerExtentsBase = AZ::Vector3(0.0f, 0.0f, 0.0f);
+            AZ::Vector3 m_innerExtentsBase = AZ::Vector3(0.0f, 0.0f, 0.0f);
+            // False until the first SetTransform succeeds. A probe whose first transform was rejected is kept (so the handle stays
+            // usable and a later valid transform recovers it) but is skipped by Simulate and FindReflectionProbes.
+            bool m_hasValidTransform = false;
+            // True after a SetTransform with a finite scale <= 1e-4 (a collapse, e.g. scaling the entity to 0 to hide it). The probe
+            // is skipped by Simulate and FindReflectionProbes until the next SetTransform with a valid scale.
+            bool m_isCollapsed = false;
+            mutable AZStd::atomic<uint64_t> m_logOccurrences[LogKindCount] = {};
+            void LogProblem(LogKind kind, const char* functionName, const char* message, const ProbeFinite::Diagnosis& diagnosis) const;
+#endif
 
             // probe volume OBBs (world space), built from position and extents
             Obb m_outerObbWs;
