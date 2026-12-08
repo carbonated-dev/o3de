@@ -217,6 +217,33 @@ namespace AZ::RHI
         return nullptr;
     }
 
+    size_t PipelineStateCache::GetPipelineStateCount(size_t* outLibraryCount) const
+    {
+        AZStd::shared_lock<AZStd::shared_mutex> lock(m_mutex);
+
+        size_t pipelineStateCount = 0;
+        size_t libraryCount = 0;
+        for (size_t i = 0; i < m_globalLibrarySet.size(); ++i)
+        {
+            if (!m_globalLibraryActiveBits[i])
+            {
+                continue;
+            }
+
+            const GlobalLibraryEntry& globalLibraryEntry = m_globalLibrarySet[i];
+            // The pending cache is also written under this mutex by AcquirePipelineState.
+            AZStd::lock_guard<AZStd::mutex> pendingLock(globalLibraryEntry.m_pendingCacheMutex);
+            pipelineStateCount += globalLibraryEntry.m_readOnlyCache.size() + globalLibraryEntry.m_pendingCache.size();
+            ++libraryCount;
+        }
+
+        if (outLibraryCount != nullptr)
+        {
+            *outLibraryCount = libraryCount;
+        }
+        return pipelineStateCount;
+    }
+
     void PipelineStateCache::Compact()
     {
         AZ_PROFILE_SCOPE(RHI, "PipelineStateCache: Compact");
